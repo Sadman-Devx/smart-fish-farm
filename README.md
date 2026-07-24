@@ -78,7 +78,7 @@
 - **Profit/Loss Report** — monthly revenue vs expenses breakdown
 - **Mortality Rate Tracker** — deaths by cause with trend charts
 - **Daily Feed & Temperature** table (last 14 days)
-- **ML-based growth prediction** using scikit-learn
+- **ML-based growth prediction** using scikit-learn (RandomForest, GradientBoosting, LinearRegression) and XGBoost, cross-validated to auto-select the best model
 - **FCR (Feed Conversion Ratio)** analytics
 - **Benchmarking** — compare farm performance against industry standards
 - Feed consumption, biomass, and weather trend charts
@@ -117,7 +117,7 @@
 | Task Queue | Celery + Celery Beat |
 | REST API | Django REST Framework |
 | AI / LLM | Google Gemini (google-genai) |
-| ML | scikit-learn, numpy, pandas |
+| ML | scikit-learn, XGBoost, numpy, pandas |
 | Weather | OpenWeatherMap API |
 | SMS | Twilio |
 | Auth | django-allauth (Google OAuth + Email OTP) |
@@ -164,7 +164,7 @@ smart-fish-farm/
 │       ├── feed_calculator.py   # Smart feed kg calculation (biomass + temp)
 │       ├── weather_ingest.py    # OpenWeatherMap API integration
 │       ├── growth_prediction.py # Fish growth prediction algorithm
-│       ├── ml_prediction.py     # scikit-learn ML prediction models
+│       ├── ml_prediction.py     # scikit-learn + XGBoost ML prediction models
 │       ├── analytics.py         # Analytics data processing
 │       ├── benchmarking.py      # Farm performance benchmarking
 │       ├── fcr_analytics.py     # Feed Conversion Ratio analytics

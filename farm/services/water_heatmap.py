@@ -23,8 +23,12 @@ SAFE_RANGES = {
         "warn_low":     17.0, "critical_low": 15.0,
     },
     "do": {
+        # optimal_low/optimal_high define the full optimal window (used directly by
+        # _get_status/_normalize); below optimal_low is a warning, at/below
+        # critical_low is critical, above optimal_high is a (non-critical)
+        # oversaturation warning.
         "optimal_low":  6.0, "optimal_high": 9.0,
-        "warn_low":     5.0, "critical_low": 4.0,
+        "critical_low": 4.0,
     },
     "ph": {
         "optimal_low":  7.0, "optimal_high": 8.5,
@@ -54,7 +58,9 @@ def _get_status(value: float, metric: str) -> str:
         if value >= r.get("warn_high", 31) or value <= r.get("warn_low", 17): return "warning"
     elif metric == "do":
         if value <= r.get("critical_low", 4): return "critical"
-        if value <= r.get("warn_low", 5): return "warning"
+        if value < r.get("optimal_low", 6): return "warning"
+        if value <= r.get("optimal_high", 9): return "optimal"
+        return "warning"  # above optimal_high — oversaturation risk, not yet critical
     elif metric == "ph":
         if value <= r.get("critical_low", 6) or value >= r.get("critical_high", 9.5): return "critical"
         if value <= r.get("warn_low", 6.5) or value >= r.get("warn_high", 9): return "warning"
@@ -74,9 +80,13 @@ def _normalize(value: float, metric: str) -> float:
         return min((opt_low - value) / _safe_diff(opt_low, r.get("critical_low", 15)), 1.0)
     
     if metric == "do":
-        opt = r.get("optimal_low", 6)
-        if value >= opt: return 0.0
-        return min((opt - value) / _safe_diff(opt, r.get("critical_low", 4)), 1.0)
+        opt_low, opt_high = r.get("optimal_low", 6), r.get("optimal_high", 9)
+        if opt_low <= value <= opt_high: return 0.0
+        # Distance-to-critical span reused symmetrically for the upper side too,
+        # since no separate critical-high threshold is defined/justified for DO oversaturation.
+        span = _safe_diff(opt_low, r.get("critical_low", 4))
+        if value < opt_low: return min((opt_low - value) / span, 1.0)
+        return min((value - opt_high) / span, 1.0)
     
     if metric == "ph":
         opt_low, opt_high = r.get("optimal_low", 7), r.get("optimal_high", 8.5)
@@ -119,8 +129,8 @@ def build_water_quality_heatmap(user=None, days: int = 7) -> dict[str, Any]:
 
     metrics_out: dict[str, dict] = {
         "temp": {"cells": [], "safe_range": "22–30°C",   "unit": "°C",   "label": "Water Temp"},
-        "do":   {"cells": [], "safe_range": "5–9 mg/L",  "unit": "mg/L", "label": "Dissolved O₂"},
-        "ph":   {"cells": [], "safe_range": "6.5–9.0",   "unit": "",     "label": "pH"},
+        "do":   {"cells": [], "safe_range": "6–9 mg/L",  "unit": "mg/L", "label": "Dissolved O₂"},
+        "ph":   {"cells": [], "safe_range": "7.0–8.5",   "unit": "",     "label": "pH"},
     }
 
     critical_count = 0

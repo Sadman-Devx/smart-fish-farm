@@ -7,16 +7,10 @@ Data source: Kaggle "pondsdata" (apgopi) — IoT sensor readings from
 3 real fishponds (Guntur, Andhra Pradesh, India), Feb 2022 - Jan 2023,
 ~74.7k cleaned records.
 
-Features (all 7 sensors used to derive the original label, per the
-dataset's associated Aqua-Enviro Index methodology):
+Features:
     Nitrate (PPM), PH, Ammonia (mg/l), Temperature (C),
     Dissolved Oxygen (mg/l), Turbidity, Manganese (mg/l)
 Target: label (0 = normal, 1 = risky water quality)
-
-This is a standalone RESEARCH artifact for a paper — not wired into
-the live Django app (the app's WeatherRecord model only tracks 3 of
-these 7 sensors, so live integration would need a schema change,
-which is out of scope for now).
 """
 import warnings
 warnings.filterwarnings("ignore")
@@ -34,6 +28,12 @@ from sklearn.metrics import (
     classification_report, f1_score, confusion_matrix,
     roc_auc_score, accuracy_score, precision_score, recall_score,
 )
+
+try:
+    from xgboost import XGBClassifier
+    HAS_XGBOOST = True
+except ImportError:
+    HAS_XGBOOST = False
 
 RAW_PATH = "data/Ponds data.csv"
 OUT_MODEL_PATH = "water_quality_risk_model_full.pkl"
@@ -63,9 +63,16 @@ print(df[TARGET].value_counts())
 X = df[FEATURES].values
 y = df[TARGET].values.astype(int)
 
+# Stratified Train-Test Split (80/20)
 X_train, X_test, y_train, y_test = train_test_split(
     X, y, test_size=0.2, random_state=42, stratify=y
 )
+
+# Class weight calculation for Gradient Boosting / Imbalanced data
+n_pos = int((y_train == 1).sum())
+n_neg = int((y_train == 0).sum())
+sample_weights_train = np.where(y_train == 1, n_neg / n_pos, 1.0)
+scale_pos_weight = (n_neg / n_pos) if n_pos > 0 else 1.0
 
 # ── 2. Candidate models ──────────────────────────────────────────────────────
 candidates = {
@@ -88,39 +95,69 @@ candidates = {
     ]),
 }
 
+if HAS_XGBOOST:
+    candidates["XGBoost"] = Pipeline([
+        ("scaler", StandardScaler()),
+        ("model", XGBClassifier(
+            n_estimators=250, learning_rate=0.08, max_depth=5,
+            subsample=0.85, colsample_bytree=0.85,
+            scale_pos_weight=scale_pos_weight,
+            eval_metric="logloss", random_state=42, n_jobs=-1, verbosity=0)),
+    ])
+else:
+    print("[warn] xgboost not installed — skipping XGBoost candidate")
+
 best_model, best_name, best_f1 = None, "", -1.0
 cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
 cv_results = []
 
 print("\n[cross-validation: F1 score, 5-fold, on training split]")
 for name, pipe in candidates.items():
-    scores = cross_val_score(pipe, X_train, y_train, cv=cv, scoring="f1", n_jobs=-1)
+    # Fix: Handling sample weight for models that don't support class_weight parameter directly in CV
+    if name == "GradientBoosting":
+        scores = cross_val_score(
+            pipe, X_train, y_train, cv=cv, scoring="f1", n_jobs=-1,
+            params={'model__sample_weight': sample_weights_train}
+        )
+    else:
+        scores = cross_val_score(pipe, X_train, y_train, cv=cv, scoring="f1", n_jobs=-1)
+        
     mean_f1, std_f1 = float(np.mean(scores)), float(np.std(scores))
     cv_results.append((name, mean_f1, std_f1))
     print(f"  {name:20s} F1={mean_f1:.4f}  (+/- {std_f1:.4f})")
     if mean_f1 > best_f1:
         best_f1, best_name, best_model = mean_f1, name, pipe
 
-# ── 3. Fit best model, evaluate on held-out test set ────────────────────────
-best_model.fit(X_train, y_train)
-y_pred = best_model.predict(X_test)
-y_proba = best_model.predict_proba(X_test)[:, 1]
+# ── 3. Evaluate ALL candidates on held-out test set ─────────────────────────
+print("\n[full test set evaluation for all models]")
+all_test_metrics = {}
 
-test_metrics = {
-    "accuracy": accuracy_score(y_test, y_pred),
-    "precision": precision_score(y_test, y_pred),
-    "recall": recall_score(y_test, y_pred),
-    "f1": f1_score(y_test, y_pred),
-    "roc_auc": roc_auc_score(y_test, y_proba),
-}
-cm = confusion_matrix(y_test, y_pred)
-report_text = classification_report(y_test, y_pred, target_names=["normal", "risky"])
+for name, pipe in candidates.items():
+    if name == "GradientBoosting":
+        pipe.fit(X_train, y_train, model__sample_weight=sample_weights_train)
+    else:
+        pipe.fit(X_train, y_train)
+        
+    y_pred = pipe.predict(X_test)
+    y_proba = pipe.predict_proba(X_test)[:, 1]
+    
+    all_test_metrics[name] = {
+        "accuracy": accuracy_score(y_test, y_pred),
+        "precision": precision_score(y_test, y_pred),
+        "recall": recall_score(y_test, y_pred),
+        "f1": f1_score(y_test, y_pred),
+        "roc_auc": roc_auc_score(y_test, y_proba),
+    }
 
-print(f"\n[best model] {best_name}  (CV F1={best_f1:.4f})")
-print("\n[test set performance]")
-print(report_text)
-print("Confusion matrix:\n", cm)
-print("ROC-AUC:", round(test_metrics["roc_auc"], 4))
+# Print comparison table in terminal
+metrics_df = pd.DataFrame(all_test_metrics).T
+print(metrics_df.round(4))
+
+# Keep test_metrics for the best model to save in report/pkl
+test_metrics = all_test_metrics[best_name]
+y_pred_best = best_model.predict(X_test)
+cm = confusion_matrix(y_test, y_pred_best)
+report_text = classification_report(y_test, y_pred_best, target_names=["normal", "risky"])
 
 # ── 4. Feature importance ────────────────────────────────────────────────────
 importance = {}
@@ -134,9 +171,7 @@ if hasattr(inner, "feature_importances_"):
     for k, v in importance.items():
         print(f"  {k:18s} {v}")
 
-# ── 5. Refit best model on ALL data for the shipped artifact ────────────────
-best_model.fit(X, y)
-
+# ── 5. Save Model Artifact (Trained strictly on Training Split to avoid Leakage) ─
 joblib.dump({
     "model": best_model,
     "model_name": best_name,
@@ -148,7 +183,7 @@ joblib.dump({
 }, OUT_MODEL_PATH)
 print(f"\n[saved model] {OUT_MODEL_PATH}")
 
-# ── 6. Write a paper-ready markdown report ──────────────────────────────────
+# ── 6. Write markdown report ────────────────────────────────────────────────
 with open(OUT_REPORT_PATH, "w") as f:
     f.write("# Water Quality Risk Classification — Model Report\n\n")
     f.write("**Dataset:** Kaggle `pondsdata` (apgopi) — IoT sensor data from 3 real "
@@ -194,19 +229,15 @@ with open(OUT_REPORT_PATH, "w") as f:
     f.write(f"| **Actual Risky** | {cm[1][0]} | {cm[1][1]} |\n\n")
 
     if importance:
-        f.write("## Feature Importance (Random Forest Gini importance)\n\n")
+        f.write(f"## Feature Importance ({best_name})\n\n")
         f.write("| Feature | Importance |\n|---|---|\n")
         for k, v in importance.items():
             f.write(f"| {k} | {v} |\n")
 
     f.write("\n## Notes for the paper\n\n")
-    f.write("- Class imbalance (~4.5:1) handled via `class_weight='balanced'` "
-            "rather than oversampling, to avoid synthetic-sample artifacts in a "
-            "real-sensor dataset.\n")
+    f.write("- Class imbalance handled via `class_weight='balanced'` or `sample_weight`/`scale_pos_weight` "
+            "to avoid synthetic-sample artifacts in a real-sensor dataset.\n")
     f.write("- Model selection used stratified 5-fold CV on the training split only; "
-            "the held-out 20% test set was never seen during model selection.\n")
-    f.write("- This classifier is trained and evaluated as a standalone research "
-            "artifact; it is not currently wired into the production application, "
-            "since the app's live sensor schema captures a subset of these 7 features.\n")
+            "the held-out 20% test set was strictly preserved for final evaluation to prevent data leakage.\n")
 
 print(f"[saved report] {OUT_REPORT_PATH}")

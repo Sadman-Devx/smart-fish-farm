@@ -23,7 +23,8 @@
 | Model | Mean F1 | Std Dev |
 |---|---|---|
 | RandomForest | 0.7849 | ±0.0035 |
-| GradientBoosting | 0.7684 | ±0.0066 |
+| XGBoost | 0.7800 | ±0.0027 |
+| GradientBoosting | 0.7772 | ±0.0030 |
 | LogisticRegression | 0.7581 | ±0.0047 |
 
 **Best model:** RandomForest
@@ -58,7 +59,7 @@ weighted avg       0.93      0.90      0.91     14942
 | **Actual Normal** | 10865 | 1397 |
 | **Actual Risky** | 50 | 2630 |
 
-## Feature Importance (Random Forest Gini importance)
+## Feature Importance (RandomForest)
 
 | Feature | Importance |
 |---|---|
@@ -72,6 +73,5 @@ weighted avg       0.93      0.90      0.91     14942
 
 ## Notes for the paper
 
-- Class imbalance (~4.5:1) handled via `class_weight='balanced'` rather than oversampling, to avoid synthetic-sample artifacts in a real-sensor dataset.
-- Model selection used stratified 5-fold CV on the training split only; the held-out 20% test set was never seen during model selection.
-- This classifier is trained and evaluated as a standalone research artifact; it is not currently wired into the production application, since the app's live sensor schema captures a subset of these 7 features.
+- Class imbalance handled via `class_weight='balanced'` or `sample_weight`/`scale_pos_weight` to avoid synthetic-sample artifacts in a real-sensor dataset.
+- Model selection used stratified 5-fold CV on the training split only; the held-out 20% test set was strictly preserved for final evaluation to prevent data leakage.

@@ -1,6 +1,10 @@
 """
 farm/services/ml_prediction.py 
 =========================================================
+Trains and selects the best regressor (RandomForest, GradientBoosting,
+XGBoost, LinearRegression) — via cross-validated MAE — to predict a fish
+batch's next average weight (grams). Falls back to a formula-based
+estimate (see growth_prediction.py) if training/prediction fails.
 """
 from __future__ import annotations
 
@@ -99,9 +103,8 @@ def _extract_features(batch) -> dict[str, float]:
 
 def _features_to_array(features: dict[str, float]) -> np.ndarray:
     feature_order = [
-        "age_days", "biomass_kg", "current_avg_weight_g", "water_temp_c",
-        "dissolved_oxygen", "ph", "feed_kg_7days", "species_encoded",
-        "pond_area_m2", "survival_rate",
+        "age_days", "water_temp_c", "dissolved_oxygen", "ph", 
+        "feed_kg_7days", "species_encoded", "pond_area_m2", "survival_rate",
     ]
     return np.array([[features[k] for k in feature_order]], dtype=np.float64)
 
@@ -187,8 +190,8 @@ def _build_training_data() -> tuple[np.ndarray, np.ndarray, int]:
             species_enc = SPECIES_ENCODING.get(batch.species or "other", 3)
 
             row = [
-                age_days, biomass_kg, avg_weight_g, water_temp_c,
-                dissolved_oxygen, ph, feed_7days, species_enc, pond_area, survival_rate,
+                age_days, water_temp_c, dissolved_oxygen, ph, 
+                feed_7days, species_enc, pond_area, survival_rate,
             ]
             X_rows.append(row)
             y_vals.append(nxt_weight_g)
@@ -226,7 +229,8 @@ def _generate_synthetic_data(n_samples: int = 300) -> tuple[np.ndarray, np.ndarr
         biomass_kg = (survival_rate / 100) * rng.integers(500, 3000) * current_weight_g / 1000.0
         next_weight_g = current_weight_g + daily_gain_g * rng.uniform(5, 10)
 
-        X_rows.append([age_days, biomass_kg, current_weight_g, water_temp_c, dissolved_oxygen, ph, feed_kg_7days, float(species_encoded), pond_area_m2, survival_rate])
+
+        X_rows.append([age_days, water_temp_c, dissolved_oxygen, ph, feed_kg_7days, float (species_encoded), pond_area_m2, survival_rate])
         y_vals.append(next_weight_g)
 
     return np.array(X_rows, dtype=np.float64), np.array(y_vals, dtype=np.float64)
@@ -245,9 +249,8 @@ class MLGrowthPredictor:
     CACHE_TTL_SECONDS = 300  # 5 minutes
 
     FEATURE_NAMES = [
-        "age_days", "biomass_kg", "current_avg_weight_g", "water_temp_c",
-        "dissolved_oxygen", "ph", "feed_kg_7days", "species_encoded",
-        "pond_area_m2", "survival_rate",
+        "age_days", "water_temp_c", "dissolved_oxygen", "ph", 
+        "feed_kg_7days", "species_encoded", "pond_area_m2", "survival_rate",
     ]
 
     def _train(self) -> tuple[Any, str, float, int]:
@@ -274,6 +277,23 @@ class MLGrowthPredictor:
             "GradientBoosting": Pipeline([("scaler", StandardScaler()), ("model", GradientBoostingRegressor(n_estimators=120, learning_rate=0.08, max_depth=5, subsample=0.85, random_state=42))]),
             "LinearRegression": Pipeline([("scaler", StandardScaler()), ("model", LinearRegression())]),
         }
+
+        # XGBoost is an optional dependency — degrade gracefully (skip the
+        # candidate, keep training the rest) if it isn't installed rather
+        # than blowing up the whole prediction pipeline.
+        try:
+            from xgboost import XGBRegressor
+            candidates["XGBoost"] = Pipeline([
+                ("scaler", StandardScaler()),
+                ("model", XGBRegressor(
+                    n_estimators=150, learning_rate=0.08, max_depth=5,
+                    subsample=0.85, colsample_bytree=0.85,
+                    reg_lambda=1.0, random_state=42, n_jobs=-1, verbosity=0,
+                )),
+            ])
+        except ImportError:
+            logger.warning("[ML] xgboost not installed — skipping XGBoost candidate. "
+                            "Run `pip install xgboost` to enable it.")
 
         best_model, best_name, best_score, best_mae = None, "", -999.0, float("inf")
         cv_folds = min(5, max(2, len(y) // 20))
@@ -438,6 +458,20 @@ def compare_models_for_paper() -> dict[str, Any]:
         "Gradient Boosting": Pipeline([("scaler", StandardScaler()), ("model", GradientBoostingRegressor(n_estimators=120, learning_rate=0.08, random_state=42))]),
         "Linear Regression": Pipeline([("scaler", StandardScaler()), ("model", LinearRegression())]),
     }
+
+    # XGBoost is optional — same graceful-skip behavior as in MLGrowthPredictor._train().
+    try:
+        from xgboost import XGBRegressor
+        candidates["XGBoost"] = Pipeline([
+            ("scaler", StandardScaler()),
+            ("model", XGBRegressor(
+                n_estimators=150, learning_rate=0.08, max_depth=5,
+                subsample=0.85, colsample_bytree=0.85,
+                reg_lambda=1.0, random_state=42, n_jobs=-1, verbosity=0,
+            )),
+        ])
+    except ImportError:
+        logger.warning("[ML] xgboost not installed — skipping XGBoost candidate in comparison.")
 
     # NOTE: all three metrics (R2, MAE, RMSE) are computed via the SAME 5-fold
     # cross-validation, i.e. all out-of-sample. Comparing an out-of-sample R2
