@@ -9,7 +9,8 @@ REST API permission & isolation policy:
 from rest_framework import generics
 from rest_framework.permissions import IsAuthenticatedOrReadOnly
 from rest_framework import serializers
-from .services.generate_water_alerts import generate_water_alerts  
+from .services.generate_water_alerts import generate_water_alerts
+from .services.alert_dispatch import dispatch_water_alerts  
 from django.shortcuts import get_object_or_404
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -115,7 +116,7 @@ class WeatherRecordListAPI(generics.ListCreateAPIView):
             )
         
         record = serializer.save()
-        generate_water_alerts(record)
+        dispatch_water_alerts(record)
 
 
 class FeedLogListAPI(generics.ListCreateAPIView):

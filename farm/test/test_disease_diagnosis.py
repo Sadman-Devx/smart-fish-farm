@@ -208,6 +208,6 @@ class CommandTests(SimpleTestCase):
                                 "response_time_s": 1.0, "error": ""})
             call_command("evaluate_disease_diagnosis", analyze_only=True, csv=str(p),
                          out_dir=out, stdout=mock.MagicMock())
-            md = next(Path(out).glob("disease_diagnosis_report_constrained_*.md")).read_text()
+            md = next(Path(out).glob("disease_diagnosis_report_constrained_*.md")).read_text(encoding="utf-8")
             self.assertIn("3/4 = 75.0%", md)
             self.assertIn("below the planned 50 images/class", md)

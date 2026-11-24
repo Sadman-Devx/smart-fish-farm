@@ -187,6 +187,11 @@ DEFAULT_MARKET_WEIGHT_G = float(os.environ.get("DEFAULT_MARKET_WEIGHT_G", "500")
 CELERY_BROKER_URL     = os.environ.get("CELERY_BROKER_URL", "redis://localhost:6379/0")
 CELERY_RESULT_BACKEND = CELERY_BROKER_URL
 
+# Water-quality alerts (DB writes + e-mail) can run in a Celery worker instead
+# of inside the sensor POST request. Off by default so a missing Redis broker
+# never breaks ingestion; set ALERTS_ASYNC=True (and run a worker) in production.
+ALERTS_ASYNC = os.environ.get("ALERTS_ASYNC", "False") == "True"
+
 CELERY_TIMEZONE   = 'Asia/Dhaka'
 CELERY_ENABLE_UTC = False
 

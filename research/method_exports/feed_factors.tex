@@ -1,0 +1,35 @@
+% requires \usepackage{booktabs}
+\begin{table}[htbp]
+\centering
+\caption{Temperature factor $\mathrm{TF}$ (ambient temperature, $^\circ$C).}
+\label{tab:tf}
+\begin{tabular}{lc}
+\toprule
+Ambient temp. & Multiplier \\
+\midrule
+$<18$ & 0.10 \\
+$18$--$<22$ & 0.40 \\
+$22$--$<26$ & 0.70 \\
+$26$--$30$ & 1.00 \\
+$>30$ & 0.90 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{Size factor $\mathrm{SF}$ (current mean weight, g).}
+\label{tab:sf}
+\begin{tabular}{lc}
+\toprule
+Mean weight & Multiplier \\
+\midrule
+$<5$ & 3.75 \\
+$5$--$<20$ & 2.00 \\
+$20$--$<50$ & 1.25 \\
+$50$--$<150$ & 1.00 \\
+$150$--$<300$ & 0.50 \\
+$\geq 300$ & 0.30 \\
+\bottomrule
+\end{tabular}
+\end{table}

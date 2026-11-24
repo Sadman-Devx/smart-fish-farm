@@ -594,3 +594,28 @@ class FactorTableTests(TestCase):
         weights = [1, 4.9, 5, 19.9, 20, 49.9, 50, 149.9, 150, 299.9, 300, 800]
         factors = [_size_factor(w) for w in weights]
         self.assertEqual(factors, sorted(factors, reverse=True))
+
+
+class MethodExportTests(TestCase):
+    def test_export_matches_code(self):
+        import tempfile
+        from pathlib import Path
+        from io import StringIO
+        from django.core.management import call_command
+        from farm.services.feed_calculator import (
+            DEFAULT_FEEDING_PROFILES, SIZE_FACTORS, TEMP_FACTORS, ensure_default_feeding_profiles)
+        with tempfile.TemporaryDirectory() as d:
+            call_command("export_method_tables", out_dir=d, stdout=StringIO())
+            tex = (Path(d) / "feeding_profiles.tex").read_text(encoding="utf-8")
+            self.assertIn("\\toprule", tex)
+            for p in DEFAULT_FEEDING_PROFILES:
+                self.assertIn(f"{p['min_temp_c']:g} & {p['max_temp_c']:g} & {p['feeding_rate_pct']:.1f}", tex)
+            ft = (Path(d) / "feed_factors.tex").read_text(encoding="utf-8")
+            for v in list(TEMP_FACTORS) + list(SIZE_FACTORS):
+                self.assertIn(f"{v:.2f}", ft)
+            self.assertIn("Fish Doctor", (Path(d) / "gemini_prompt_en.txt").read_text(encoding="utf-8"))
+            self.assertTrue((Path(d) / "gemini_prompt_bn.txt").exists())
+            # DB seeding and the export use the same constant
+            ensure_default_feeding_profiles()
+            call_command("export_method_tables", out_dir=d, from_db=True, stdout=StringIO())
+            self.assertEqual(tex, (Path(d) / "feeding_profiles.tex").read_text(encoding="utf-8"))

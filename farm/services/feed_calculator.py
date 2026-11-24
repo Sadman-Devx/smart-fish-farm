@@ -32,6 +32,9 @@ Two DIFFERENT temperature effects are applied (do not confuse them):
   * temperature_factor(T_ambient) — appetite multiplier chosen from the AMBIENT
                                  (air) temperature.
 Both use the same water/air value when only one temperature is available.
+Terminology used in the paper: "TemperatureEfficiency" / "TF" = temperature_factor()
+above (a multiplier in 0.10-1.00 on the AMBIENT temperature). It is NOT the
+profile rate, which is a separate function of the WATER temperature.
 Bands are half-open [min, max) everywhere (a value on a boundary belongs to the
 UPPER band); the top-most profile also includes its own max.
 
@@ -195,6 +198,18 @@ def _size_factor(avg_weight_g: float, factors: tuple = SIZE_FACTORS) -> float:
     return factors[5]
 
 
+# Default FeedingProfile bands (single source of truth: used to seed the database
+# AND by `manage.py export_method_tables`, so the paper table cannot drift from
+# the code). Rates are engineering approximations, see PARAMETER_PROVENANCE.
+DEFAULT_FEEDING_PROFILES: list = [
+    {"name": "🥶 শীতকালীন (18-22°C)",    "min_temp_c": 18.0, "max_temp_c": 22.0, "feeding_rate_pct": 1.5},
+    {"name": "🌤️ মৌসুমী (22-26°C)",      "min_temp_c": 22.0, "max_temp_c": 26.0, "feeding_rate_pct": 3.0},
+    {"name": "☀️ আদর্শ (26-30°C)",        "min_temp_c": 26.0, "max_temp_c": 30.0, "feeding_rate_pct": 4.0},
+    {"name": "🔥 গরমকালীন (30-34°C)",    "min_temp_c": 30.0, "max_temp_c": 34.0, "feeding_rate_pct": 3.0},
+    {"name": "🌡️ অতিরিক্ত গরম (34-38°C)", "min_temp_c": 34.0, "max_temp_c": 38.0, "feeding_rate_pct": 2.0},
+]
+
+
 # ── স্তর ১: Auto-Generate Feeding Profiles ───────────────────────────────────
 
 def ensure_default_feeding_profiles() -> None:
@@ -205,41 +220,8 @@ def ensure_default_feeding_profiles() -> None:
     if FeedingProfile.objects.exists():
         return  # ইতিমধ্যে আছে, কিছু করার দরকার নেই
 
-    default_profiles = [
-        {
-            "name": "🥶 শীতকালীন (18-22°C)",
-            "min_temp_c": 18.0,
-            "max_temp_c": 22.0,
-            "feeding_rate_pct": 1.5,
-        },
-        {
-            "name": "🌤️ মৌসুমী (22-26°C)",
-            "min_temp_c": 22.0,
-            "max_temp_c": 26.0,
-            "feeding_rate_pct": 3.0,
-        },
-        {
-            "name": "☀️ আদর্শ (26-30°C)",
-            "min_temp_c": 26.0,
-            "max_temp_c": 30.0,
-            "feeding_rate_pct": 4.0,
-        },
-        {
-            "name": "🔥 গরমকালীন (30-34°C)",
-            "min_temp_c": 30.0,
-            "max_temp_c": 34.0,
-            "feeding_rate_pct": 3.0,
-        },
-        {
-            "name": "🌡️ অতিরিক্ত গরম (34-38°C)",
-            "min_temp_c": 34.0,
-            "max_temp_c": 38.0,
-            "feeding_rate_pct": 2.0,
-        },
-    ]
-
     created = FeedingProfile.objects.bulk_create([
-        FeedingProfile(**p) for p in default_profiles
+        FeedingProfile(**p) for p in DEFAULT_FEEDING_PROFILES
     ])
     
     logger.info(

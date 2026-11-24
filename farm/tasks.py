@@ -14,6 +14,23 @@ from .services.generate_water_alerts import generate_water_alerts
 User = get_user_model()
 
 
+@shared_task(bind=True, autoretry_for=(Exception,), retry_backoff=True, retry_backoff_max=300,
+             max_retries=3, acks_late=True)
+def process_water_alerts(self, record_id: int) -> str:
+    """
+    Run generate_water_alerts() for one WeatherRecord outside the request.
+    Idempotent enough for retries: alerts are de-duplicated on
+    (pond, alert_type, unresolved), so a retry never creates a second alert
+    (it also means a retry after a crash *between* the DB write and the e-mail
+    will not re-send that e-mail).
+    """
+    record = WeatherRecord.objects.select_related("pond__owner").filter(pk=record_id).first()
+    if record is None:
+        return "record-not-found"
+    generate_water_alerts(record)
+    return "ok"
+
+
 @shared_task
 def send_daily_feed_alert():
     today = timezone.now().date()

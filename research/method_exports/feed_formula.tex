@@ -1,0 +1,11 @@
+% requires \usepackage{amsmath}
+\begin{equation}
+F_d \;=\; B_d \cdot \frac{r\!\left(T_{\mathrm{water}}\right)}{100}
+        \cdot \mathrm{TF}\!\left(T_{\mathrm{air}}\right)
+        \cdot \mathrm{SF}\!\left(\bar{w}_d\right)
+\label{eq:feed}
+\end{equation}
+% F_d: recommended feed (kg/day); B_d: biomass (kg); r: FeedingProfile rate (% biomass/day)
+% selected by the water temperature (half-open bands [min,max), narrowest wins, default 3.0 %);
+% TF: temperature factor (multiplier 0.10-1.00) on the ambient temperature;
+% SF: size factor (multiplier 0.3-3.75) on the current mean weight (g).

@@ -58,6 +58,7 @@ from collections import defaultdict
 from datetime import timedelta, date
 
 from .services.generate_water_alerts import generate_water_alerts
+from .services.alert_dispatch import dispatch_water_alerts
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.admin.views.decorators import staff_member_required
@@ -984,7 +985,7 @@ def weather_create(request):
         form = forms.WeatherRecordForm(request.POST, user=request.user)
         if form.is_valid():
             record = form.save()
-            generate_water_alerts(record)
+            dispatch_water_alerts(record)
             cache.delete(f"analytics_dashboard_{request.user.pk}")
             messages.success(request, "Water record saved. Alerts checked.")
             return redirect("farm:dashboard")
