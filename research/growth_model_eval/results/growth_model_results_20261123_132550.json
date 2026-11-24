@@ -1,0 +1,190 @@
+{
+  "models": [
+    {
+      "p_vs_persistence": 6.08e-51,
+      "name": "RandomForest",
+      "r2": 0.9998,
+      "r2_std": 0.0,
+      "mae": 1.44,
+      "mae_std": 0.11,
+      "rmse": 1.74,
+      "rmse_std": 0.1,
+      "n_folds": 5
+    },
+    {
+      "p_vs_persistence": 6.08e-51,
+      "name": "GradientBoosting",
+      "r2": 0.9999,
+      "r2_std": 0.0,
+      "mae": 1.37,
+      "mae_std": 0.09,
+      "rmse": 1.67,
+      "rmse_std": 0.08,
+      "n_folds": 5
+    },
+    {
+      "p_vs_persistence": 6.08e-51,
+      "name": "LinearRegression",
+      "r2": 0.9999,
+      "r2_std": 0.0001,
+      "mae": 1.23,
+      "mae_std": 0.16,
+      "rmse": 1.61,
+      "rmse_std": 0.26,
+      "n_folds": 5
+    },
+    {
+      "p_vs_persistence": 6.08e-51,
+      "name": "XGBoost",
+      "r2": 0.9999,
+      "r2_std": 0.0,
+      "mae": 1.33,
+      "mae_std": 0.1,
+      "rmse": 1.63,
+      "rmse_std": 0.14,
+      "n_folds": 5
+    },
+    {
+      "name": "Persistence (baseline)",
+      "r2": 0.9846,
+      "r2_std": 0.0,
+      "mae": 17.19,
+      "mae_std": 0.0,
+      "rmse": 17.66,
+      "rmse_std": 0.0,
+      "n_folds": 0
+    }
+  ],
+  "best_model": "LinearRegression",
+  "synthetic_cv": {
+    "k_folds": 5,
+    "seed": 42,
+    "models": [
+      {
+        "p_vs_persistence": 6.08e-51,
+        "name": "RandomForest",
+        "r2": 0.9998,
+        "r2_std": 0.0,
+        "mae": 1.44,
+        "mae_std": 0.11,
+        "rmse": 1.74,
+        "rmse_std": 0.1,
+        "n_folds": 5
+      },
+      {
+        "p_vs_persistence": 6.08e-51,
+        "name": "GradientBoosting",
+        "r2": 0.9999,
+        "r2_std": 0.0,
+        "mae": 1.37,
+        "mae_std": 0.09,
+        "rmse": 1.67,
+        "rmse_std": 0.08,
+        "n_folds": 5
+      },
+      {
+        "p_vs_persistence": 6.08e-51,
+        "name": "LinearRegression",
+        "r2": 0.9999,
+        "r2_std": 0.0001,
+        "mae": 1.23,
+        "mae_std": 0.16,
+        "rmse": 1.61,
+        "rmse_std": 0.26,
+        "n_folds": 5
+      },
+      {
+        "p_vs_persistence": 6.08e-51,
+        "name": "XGBoost",
+        "r2": 0.9999,
+        "r2_std": 0.0,
+        "mae": 1.33,
+        "mae_std": 0.1,
+        "rmse": 1.63,
+        "rmse_std": 0.14,
+        "n_folds": 5
+      },
+      {
+        "name": "Persistence (baseline)",
+        "r2": 0.9846,
+        "r2_std": 0.0,
+        "mae": 17.19,
+        "mae_std": 0.0,
+        "rmse": 17.66,
+        "rmse_std": 0.0,
+        "n_folds": 0
+      }
+    ]
+  },
+  "real_eval": {
+    "available": false,
+    "reason": "only 0 usable real rows from 0 batch(es); need >= 10 rows from >= 2 batches. All reported metrics are therefore on SYNTHETIC data and must not be presented as real-world validation."
+  },
+  "baselines": {
+    "persistence_synthetic": {
+      "r2": 0.9846,
+      "mae": 17.1917,
+      "rmse": 17.6632
+    }
+  },
+  "dataset_info": {
+    "real_samples": 0,
+    "real_batches": 0,
+    "real_used_in_training": false,
+    "synthetic_samples": 300,
+    "total_samples": 300,
+    "features": 9,
+    "feature_names": [
+      "age_days",
+      "water_temp_c",
+      "dissolved_oxygen",
+      "ph",
+      "feed_kg_7days",
+      "species_encoded",
+      "pond_area_m2",
+      "survival_rate",
+      "current_avg_weight_g"
+    ],
+    "random_seed": 42,
+    "cv_folds": 5,
+    "prediction_window_days": 7,
+    "max_gap_days": 30,
+    "real_sample_weight": 3.0
+  },
+  "synthetic_spec": {
+    "generator": "numpy.random.default_rng",
+    "seed": 42,
+    "n_samples": 300,
+    "horizon_days": 7,
+    "feature_distributions": {
+      "species_encoded": "Uniform{0,1,2,3}",
+      "age_days": "UniformInt[10, 180)",
+      "water_temp_c": "U(22.0, 32.0)",
+      "dissolved_oxygen": "U(4.0, 9.0)",
+      "ph": "U(6.5, 9.0)",
+      "pond_area_m2": "U(200, 2000)",
+      "survival_rate": "U(75, 99)",
+      "feed_kg_7days": "U(1, 20)"
+    },
+    "base_daily_gain_g": {
+      "tilapia": 3.5,
+      "catfish": 2.8,
+      "carp": 3.0,
+      "other": 2.5
+    },
+    "temp_factor": "0.3 if T<18; 0.6 if T<22; 1.0 if T<=30; else 0.85",
+    "do_factor": "min(DO/7, 1) if DO>=4 else 0.5",
+    "daily_gain_g": "base_daily_gain * temp_factor * do_factor * U(0.85, 1.15)",
+    "initial_weight_g": "U(5, 30)",
+    "current_weight_g": "initial_weight + daily_gain * age_days",
+    "target": "next_weight_g = current_weight_g + daily_gain_g * horizon_days (models are trained on gain = next - current; metrics are on weight)",
+    "current_avg_weight_g": "feature = current_weight_g (derived above)",
+    "features_without_causal_effect_by_construction": [
+      "ph",
+      "feed_kg_7days",
+      "pond_area_m2",
+      "survival_rate"
+    ],
+    "note": "Targets are generated from species, age, water temperature and DO only. High R2 on this data therefore demonstrates that the learners recover the generator, NOT real-world predictive skill."
+  }
+}

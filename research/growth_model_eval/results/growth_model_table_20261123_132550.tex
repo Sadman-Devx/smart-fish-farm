@@ -1,0 +1,17 @@
+% requires \usepackage{booktabs}
+\begin{table}[htbp]
+\centering
+\caption{Growth-prediction performance on \emph{synthetic} data only (no real validation). Mean $\pm$ std over 5 folds; seed 42.}
+\label{tab:growth}
+\begin{tabular}{lccc}
+\toprule
+Model & $R^2$ & MAE (g) & RMSE (g) \\
+\midrule
+RandomForest & $0.9998\pm0.0000$ & $1.44\pm0.11$ & $1.74\pm0.10$ \\
+GradientBoosting & $0.9999\pm0.0000$ & $1.37\pm0.09$ & $1.67\pm0.08$ \\
+LinearRegression & $0.9999\pm0.0001$ & $1.23\pm0.16$ & $1.61\pm0.26$ \\
+XGBoost & $0.9999\pm0.0000$ & $1.33\pm0.10$ & $1.63\pm0.14$ \\
+Persistence (baseline) & 0.9846 & 17.19 & 17.66 \\
+\bottomrule
+\end{tabular}
+\end{table}

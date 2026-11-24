@@ -1,0 +1,26 @@
+% requires \usepackage{booktabs}
+\begin{table}[htbp]
+\centering
+\caption{Water-quality risk classifier on three ponds (3-feature platform schema). Mean $\pm$ std; LOSO = leave-one-station-out. FPR: false-positive rate; FDR: false-discovery rate.}
+\label{tab:wq}
+\begin{tabular}{llcccc}
+\toprule
+Protocol & Model & F1 & Recall & FPR & FDR \\
+\midrule
+random 80/20 & RandomForest & $0.704\pm0.002$ & $0.772\pm0.006$ & $0.092\pm0.001$ & $0.353\pm0.002$ \\
+random 80/20 & HistGradientBoosting & $0.693\pm0.003$ & $0.794\pm0.005$ & $0.109\pm0.000$ & $0.386\pm0.001$ \\
+random 80/20 & LogisticRegression & $0.339\pm0.001$ & $0.603\pm0.003$ & $0.427\pm0.003$ & $0.764\pm0.001$ \\
+random 80/20 & XGBoost & $0.693\pm0.003$ & $0.794\pm0.007$ & $0.109\pm0.001$ & $0.386\pm0.002$ \\
+\midrule
+LOSO & RandomForest & $0.548\pm0.410$ & $0.621\pm0.504$ & $0.015\pm0.002$ & $0.313\pm0.018$ \\
+LOSO & HistGradientBoosting & $0.499\pm0.306$ & $0.650\pm0.492$ & $0.031\pm0.002$ & $0.418\pm0.094$ \\
+LOSO & LogisticRegression & $0.069\pm0.120$ & $0.043\pm0.074$ & $0.207\pm0.098$ & $0.822\pm0.308$ \\
+LOSO & XGBoost & $0.488\pm0.308$ & $0.649\pm0.500$ & $0.028\pm0.008$ & $0.401\pm0.145$ \\
+\midrule
+chronological 80/20 & RandomForest & $0.671\pm0.000$ & $0.740\pm0.000$ & $0.139\pm0.000$ & $0.385\pm0.000$ \\
+chronological 80/20 & HistGradientBoosting & $0.668\pm0.000$ & $0.755\pm0.000$ & $0.151\pm0.000$ & $0.401\pm0.000$ \\
+chronological 80/20 & LogisticRegression & $0.524\pm0.000$ & $0.734\pm0.000$ & $0.319\pm0.000$ & $0.593\pm0.000$ \\
+chronological 80/20 & XGBoost & $0.669\pm0.000$ & $0.759\pm0.000$ & $0.153\pm0.000$ & $0.402\pm0.000$ \\
+\bottomrule
+\end{tabular}
+\end{table}
