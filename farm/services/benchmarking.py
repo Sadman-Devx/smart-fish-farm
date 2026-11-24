@@ -12,6 +12,23 @@ Metrics collected:
   6. Feed Calculation Time — time for smart feed calculation (ms)
   7. Alert Generation Time — time for water alert checks (ms)
   8. API Throughput    — requests per second (simulated)
+
+CHANGES vs. the previous version (peer-review revision)
+-------------------------------------------------------
+* DB query counts are now MEASURED for every operation with Django's
+  ``CaptureQueriesContext`` (previously ml/feed/alert were hard-coded to 0).
+* ``alert_generation`` is benchmarked on a NORMAL reading (no alert -> pure
+  threshold comparison, 0 queries is the correct result) and on an ABNORMAL
+  reading (alerts are created, inside a rolled-back transaction, email
+  stubbed), so the timed code path is actually executed.
+* The ML prediction is split into ``ml_prediction_warm`` (cached model) and
+  ``ml_prediction_cold`` (includes training), instead of silently timing only
+  the cache hit.
+* The CPU sampling thread is OFF by default: it competes for the GIL and
+  distorts sub-millisecond timings.
+* Per-operation statistics (mean, std, 95 % CI, median, P95, P99) are
+  provided by ``BenchmarkSuite.per_operation``; the old pooled ``summary``
+  mixes unrelated operations and should not be quoted.
 """
 
 from __future__ import annotations
@@ -19,6 +36,7 @@ from __future__ import annotations
 import functools
 import gc
 import logging
+import math
 import platform
 import statistics
 import threading
@@ -64,7 +82,38 @@ class BenchmarkSuite:
     system_info: dict
 
     @property
+    def per_operation(self) -> dict[str, dict]:
+        """Per-operation statistics over the successful runs (use THIS in the paper)."""
+        by_op: dict[str, list[BenchmarkResult]] = {}
+        for r in self.results:
+            by_op.setdefault(r.operation, []).append(r)
+        out: dict[str, dict] = {}
+        for op, rs in by_op.items():
+            ok = [r for r in rs if r.success]
+            times = [r.elapsed_ms for r in ok]
+            n = len(times)
+            sd = statistics.stdev(times) if n > 1 else 0.0
+            out[op] = {
+                "n_runs": len(rs),
+                "n_success": n,
+                "mean_ms": round(statistics.mean(times), 3) if times else 0.0,
+                "std_ms": round(sd, 3),
+                "ci95_half_width_ms": round(_t_crit(n) * sd / math.sqrt(n), 3) if n > 1 else 0.0,
+                "median_ms": round(statistics.median(times), 3) if times else 0.0,
+                "min_ms": round(min(times), 3) if times else 0.0,
+                "max_ms": round(max(times), 3) if times else 0.0,
+                "p95_ms": round(_percentile(times, 95), 3) if times else 0.0,
+                "p99_ms": round(_percentile(times, 99), 3) if times else 0.0,
+                "avg_db_queries": round(statistics.mean(r.db_query_count for r in ok), 2) if ok else 0.0,
+                "avg_db_time_ms": round(statistics.mean(r.db_query_time_ms for r in ok), 3) if ok else 0.0,
+                "avg_memory_delta_mb": round(statistics.mean(r.memory_delta_mb for r in ok), 3) if ok else 0.0,
+                "first_error": next((r.error for r in rs if not r.success), None),
+            }
+        return out
+
+    @property
     def summary(self) -> dict:
+        """Pooled over ALL operations (kept for backwards compatibility; not meaningful to quote)."""
         if not self.results:
             return {}
         times = [r.elapsed_ms for r in self.results if r.success]
@@ -82,6 +131,17 @@ class BenchmarkSuite:
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
+
+def _t_crit(n: int) -> float:
+    """Two-sided 95 % Student-t critical value for n samples (1.96 if scipy is unavailable)."""
+    if n < 2:
+        return 0.0
+    try:
+        from scipy.stats import t
+        return float(t.ppf(0.975, n - 1))
+    except Exception:
+        return 1.96
+
 
 def _percentile(data: list[float], pct: float) -> float:
     """Calculate percentile using standard linear interpolation."""
@@ -119,21 +179,51 @@ def _get_memory_mb() -> float:
         return 0.0
 
 
+def _pkg_version(name: str) -> str:
+    try:
+        from importlib.metadata import version
+        return version(name)
+    except Exception:
+        return "n/a"
+
+
+def _cpu_model() -> str:
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8") as f:
+            for line in f:
+                if line.lower().startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+    except Exception:
+        pass
+    return platform.processor() or platform.machine() or "unknown"
+
+
 def _get_system_info() -> dict:
-    """Collect dynamic system info for paper's experimental setup section."""
+    """Hardware/software configuration for the paper's experimental-setup section."""
     try:
         proc = psutil.Process()
         vm   = psutil.virtual_memory()
+        try:
+            from django.db import connection
+            db_vendor = connection.vendor
+        except Exception:
+            db_vendor = "n/a"
         return {
+            "cpu_model":          _cpu_model(),
             "cpu_cores_logical":  psutil.cpu_count(logical=True),
             "cpu_cores_physical": psutil.cpu_count(logical=False),
             "cpu_freq_mhz":       round(psutil.cpu_freq().current, 0) if psutil.cpu_freq() else None,
+            "gpu":                "none used (all models run on CPU)",
             "total_ram_gb":       round(vm.total / (1024 ** 3), 2),
             "available_ram_gb":   round(vm.available / (1024 ** 3), 2),
             "ram_usage_pct":      vm.percent,
             "python_process_mb":  round(proc.memory_info().rss / (1024 * 1024), 2),
             "platform":           f"{platform.system()} ({platform.release()})",
             "python_version":     platform.python_version(),
+            "django_version":     _pkg_version("django"),
+            "scikit_learn_version": _pkg_version("scikit-learn"),
+            "numpy_version":      _pkg_version("numpy"),
+            "db_backend":         db_vendor,
             "benchmark_at":       datetime.now().isoformat(),
         }
     except Exception:
@@ -284,162 +374,214 @@ def _save_performance_log(**kwargs):
         logger.debug(f"[Benchmark] DB save skipped: {e}")
 
 
+# ── Core measurement routine ──────────────────────────────────────────────────
+
+def _run_measured(
+    operation: str,
+    func: Callable[[], Any],
+    *,
+    monitor_cpu: bool = False,
+    context_factory: Optional[Callable[[], Any]] = None,
+    extra_from_result: Optional[Callable[[Any], dict]] = None,
+) -> BenchmarkResult:
+    """
+    Time ``func`` once and collect memory, CPU and DB-query statistics.
+
+    * Queries are counted with ``CaptureQueriesContext`` (real count, not a constant).
+    * ``context_factory`` (optional) returns a context manager entered BEFORE and
+      exited AFTER the timed region — used for set-up / rolled-back transactions
+      that must not be part of the measurement.
+    * The timer wraps only ``func()``.
+    """
+    from contextlib import nullcontext
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    success, error, extra = True, None, {}
+    cpu_monitor = _CPUMonitor(interval=0.01) if monitor_cpu else None
+
+    with (context_factory() if context_factory else nullcontext()):
+        gc.collect()
+        mem_before = _get_memory_mb()
+        if cpu_monitor:
+            cpu_monitor.start()
+        with CaptureQueriesContext(connection) as ctx:
+            start = time.perf_counter()
+            try:
+                result = func()
+                if extra_from_result:
+                    extra = extra_from_result(result)
+            except Exception as exc:
+                success, error = False, str(exc)[:500]
+            elapsed_ms = round((time.perf_counter() - start) * 1000, 3)
+        cpu_percent = cpu_monitor.stop() if cpu_monitor else 0.0
+        gc.collect()
+        mem_after = _get_memory_mb()
+
+    queries = ctx.captured_queries
+    db_time_ms = round(sum(float(q.get("time") or 0) for q in queries) * 1000, 3)
+    return BenchmarkResult(
+        operation=operation, elapsed_ms=elapsed_ms,
+        memory_before_mb=round(mem_before, 2), memory_after_mb=round(mem_after, 2),
+        memory_delta_mb=round(mem_after - mem_before, 2), cpu_percent=cpu_percent,
+        db_query_count=len(queries), db_query_time_ms=db_time_ms,
+        timestamp=datetime.now().isoformat(), success=success, error=error, extra=extra,
+    )
+
+
 # ── Operation Benchmarkers ────────────────────────────────────────────────────
 
-def benchmark_ml_prediction(batch) -> BenchmarkResult:
-    """Benchmark ML prediction for a single batch."""
-    from .ml_prediction import ml_predict_batch_growth
+def benchmark_ml_prediction(batch, cold: bool = False, monitor_cpu: bool = False) -> BenchmarkResult:
+    """
+    ML growth prediction for one batch.
+    cold=False: model is served from the in-process cache (production steady state).
+    cold=True : the cache is invalidated first, so training + CV are INCLUDED.
+    """
+    from .ml_prediction import MLGrowthPredictor, ml_predict_batch_growth
 
-    gc.collect()
-    mem_before = _get_memory_mb()
-    cpu_monitor = _CPUMonitor(interval=0.01)
-    cpu_monitor.start()
-    start = time.perf_counter()
+    def _prepare():
+        from contextlib import contextmanager
 
-    try:
-        result = ml_predict_batch_growth(batch)
-        success = True
-        error = None
-        extra = {
-            "model_used": result.get("model_used", "") if isinstance(result, dict) else "",
-            "r2_score": result.get("r2_score", 0) if isinstance(result, dict) else 0,
-            "training_samples": result.get("training_samples_real", 0) if isinstance(result, dict) else 0,
-        }
-    except Exception as exc:
-        success = False
-        error = str(exc)[:500]
-        extra = {}
+        @contextmanager
+        def _ctx():
+            if cold:
+                MLGrowthPredictor._cached_model = None
+                MLGrowthPredictor._cache_expiry = 0.0
+            yield
+        return _ctx()
 
-    elapsed_ms = round((time.perf_counter() - start) * 1000, 3)
-    cpu_percent = cpu_monitor.stop()
-    gc.collect()
-    mem_after = _get_memory_mb()
-
-    return BenchmarkResult(
-        operation="ml_prediction", elapsed_ms=elapsed_ms,
-        memory_before_mb=round(mem_before, 2), memory_after_mb=round(mem_after, 2),
-        memory_delta_mb=round(mem_after - mem_before, 2), cpu_percent=cpu_percent,
-        db_query_count=0, db_query_time_ms=0.0,
-        timestamp=datetime.now().isoformat(), success=success, error=error, extra=extra,
+    return _run_measured(
+        "ml_prediction_cold" if cold else "ml_prediction_warm",
+        lambda: ml_predict_batch_growth(batch),
+        monitor_cpu=monitor_cpu,
+        context_factory=_prepare,
+        extra_from_result=lambda r: {
+            "model_used": r.get("model_used", "") if isinstance(r, dict) else "",
+            "r2_score": r.get("r2_score", 0) if isinstance(r, dict) else 0,
+            "training_samples_real": r.get("training_samples_real", 0) if isinstance(r, dict) else 0,
+        },
     )
 
 
-def benchmark_feed_calculation(batch) -> BenchmarkResult:
-    """Benchmark smart feed calculation."""
+def benchmark_feed_calculation(batch, monitor_cpu: bool = False) -> BenchmarkResult:
+    """Smart feed calculation (FeedingProfiles are served from the Django cache after the first call)."""
     from .feed_calculator import smart_feed_kg_for_batch
-
-    gc.collect()
-    mem_before = _get_memory_mb()
-    cpu_monitor = _CPUMonitor(interval=0.01)
-    cpu_monitor.start()
-    start = time.perf_counter()
-
-    try:
-        result = smart_feed_kg_for_batch(batch)
-        success = True
-        error = None
-        extra = {"feed_kg": float(result) if result is not None else 0}
-    except Exception as exc:
-        success = False
-        error = str(exc)[:500]
-        extra = {}
-
-    elapsed_ms = round((time.perf_counter() - start) * 1000, 3)
-    cpu_percent = cpu_monitor.stop()
-    gc.collect()
-    mem_after = _get_memory_mb()
-
-    return BenchmarkResult(
-        operation="feed_calculation", elapsed_ms=elapsed_ms,
-        memory_before_mb=round(mem_before, 2), memory_after_mb=round(mem_after, 2),
-        memory_delta_mb=round(mem_after - mem_before, 2), cpu_percent=cpu_percent,
-        db_query_count=0, db_query_time_ms=0.0,
-        timestamp=datetime.now().isoformat(), success=success, error=error, extra=extra,
+    return _run_measured(
+        "feed_calculation", lambda: smart_feed_kg_for_batch(batch),
+        monitor_cpu=monitor_cpu,
+        extra_from_result=lambda r: {"feed_kg": float(r) if r is not None else 0},
     )
 
 
-def benchmark_alert_generation(weather_record) -> BenchmarkResult:
-    """Benchmark water quality alert generation."""
-    from .generate_water_alerts import generate_water_alerts
+def _alert_probe_record(pond, abnormal: bool):
+    """UNSAVED WeatherRecord used as input for the alert benchmark (no DB write)."""
+    from django.utils import timezone
+    from ..models import WeatherRecord
+    temp, do, ph = (35.0, 3.0, 5.5) if abnormal else (28.0, 6.5, 7.5)
+    return WeatherRecord(pond=pond, timestamp=timezone.now(), water_temp_c=temp,
+                         dissolved_oxygen_mg_l=do, ph=ph, rainfall_mm=0, source="sensor")
 
-    gc.collect()
-    mem_before = _get_memory_mb()
-    cpu_monitor = _CPUMonitor(interval=0.01)
-    cpu_monitor.start()
-    start = time.perf_counter()
 
-    try:
-        generate_water_alerts(weather_record)
-        success = True
-        error = None
-    except Exception as exc:
-        success = False
-        error = str(exc)[:500]
+def benchmark_alert_generation(weather_record, abnormal: bool | None = None,
+                               monitor_cpu: bool = False) -> BenchmarkResult:
+    """
+    Water-quality alert generation.
 
-    elapsed_ms = round((time.perf_counter() - start) * 1000, 3)
-    cpu_percent = cpu_monitor.stop()
-    gc.collect()
-    mem_after = _get_memory_mb()
+    Normal reading   -> no condition fires; the correct DB-query count is 0 and the
+                        time is a pure threshold comparison.
+    Abnormal reading -> alerts are created and the e-mail body is built. The run is
+                        wrapped in a transaction that is rolled back, existing
+                        unresolved alerts of the pond are removed inside it (so the
+                        'create' path is really exercised) and ``send_email_notification``
+                        is stubbed: SMTP I/O is NOT included. In production that
+                        send is synchronous inside the API POST request.
+    """
+    import importlib
+    from contextlib import contextmanager
+    from unittest import mock
 
-    return BenchmarkResult(
-        operation="alert_generation", elapsed_ms=elapsed_ms,
-        memory_before_mb=round(mem_before, 2), memory_after_mb=round(mem_after, 2),
-        memory_delta_mb=round(mem_after - mem_before, 2), cpu_percent=cpu_percent,
-        db_query_count=0, db_query_time_ms=0.0,
-        timestamp=datetime.now().isoformat(), success=success, error=error, extra={},
+    alerts_mod = importlib.import_module("farm.services.generate_water_alerts")
+    if abnormal is None:                     # backwards compatible: use the record as given
+        label, record, pond = "alert_generation", weather_record, None
+    else:
+        pond = weather_record.pond
+        record = _alert_probe_record(pond, abnormal)
+        label = "alert_generation_abnormal" if abnormal else "alert_generation_normal"
+
+    @contextmanager
+    def _rolled_back():
+        from django.db import transaction
+        from ..models import FarmAlert
+        with transaction.atomic():
+            if pond is not None:
+                FarmAlert.objects.filter(pond=pond, resolved=False).delete()
+            try:
+                yield
+            finally:
+                transaction.set_rollback(True)
+
+    def _call():
+        with mock.patch.object(alerts_mod, "send_email_notification") as mail:
+            alerts_mod.generate_water_alerts(record)
+        return mail.call_count
+
+    return _run_measured(
+        label, _call, monitor_cpu=monitor_cpu,
+        context_factory=_rolled_back if pond is not None else None,
+        extra_from_result=lambda n_mails: {"emails_stubbed": n_mails},
     )
 
 
 # ── Full Benchmark Suite ──────────────────────────────────────────────────────
 
-def run_full_benchmark(n_iterations: int = 10, warmup: int = 2) -> BenchmarkSuite:
+def run_full_benchmark(n_iterations: int = 10, warmup: int = 2,
+                       cold_iterations: int = 5, monitor_cpu: bool = False) -> BenchmarkSuite:
     """
-    Run complete benchmark suite. Includes warm-up phase to eliminate cold-start.
+    Run the complete benchmark suite. Warm-up iterations are executed first and
+    discarded. ``cold_iterations`` (default 5) bounds the number of cold-start ML
+    runs because each one retrains the models.
     """
-    from ..models import FishBatch, WeatherRecord
+    from ..models import FishBatch, WeatherRecord, Pond
 
     started_at = datetime.now().isoformat()
     all_results: list[BenchmarkResult] = []
     system_info = _get_system_info()
 
     batch = FishBatch.objects.select_related("pond").first()
-    weather_record = WeatherRecord.objects.first()
+    weather_record = WeatherRecord.objects.select_related("pond").first()
+    alert_pond = (weather_record.pond if weather_record
+                  else (batch.pond if batch and batch.pond else Pond.objects.first()))
 
     if not batch:
         logger.warning("[Benchmark] No FishBatch found")
 
-    # 1. ML Prediction
+    def _collect(label: str, fn: Callable[[], BenchmarkResult], n: int, n_warm: int):
+        logger.info(f"[Benchmark] {label}: {n_warm} warmup + {n} measured")
+        for _ in range(n_warm):
+            fn()
+        for i in range(n):
+            r = fn()
+            r.extra["iteration"] = i + 1
+            all_results.append(r)
+
     if batch:
-        logger.info(f"[Benchmark] ML prediction: {warmup} warmup + {n_iterations} measured")
-        for _ in range(warmup): benchmark_ml_prediction(batch)
-        for i in range(n_iterations):
-            r = benchmark_ml_prediction(batch); r.extra["iteration"] = i + 1; all_results.append(r)
+        _collect("ML prediction (warm)", lambda: benchmark_ml_prediction(batch, cold=False, monitor_cpu=monitor_cpu),
+                 n_iterations, warmup)
+        _collect("ML prediction (cold, includes training)",
+                 lambda: benchmark_ml_prediction(batch, cold=True, monitor_cpu=monitor_cpu),
+                 cold_iterations, 0)
+        _collect("Feed calculation", lambda: benchmark_feed_calculation(batch, monitor_cpu=monitor_cpu),
+                 n_iterations, warmup)
 
-    # 2. Feed Calculation
-    if batch:
-        logger.info(f"[Benchmark] Feed calculation: {warmup} warmup + {n_iterations} measured")
-        for _ in range(warmup): benchmark_feed_calculation(batch)
-        for i in range(n_iterations):
-            r = benchmark_feed_calculation(batch); r.extra["iteration"] = i + 1; all_results.append(r)
+    if alert_pond:
+        probe = type("P", (), {"pond": alert_pond})()      # only .pond is read
+        for abnormal in (False, True):
+            _collect(f"Alert generation ({'abnormal' if abnormal else 'normal'})",
+                     lambda ab=abnormal: benchmark_alert_generation(probe, abnormal=ab, monitor_cpu=monitor_cpu),
+                     n_iterations, warmup)
 
-    # 3. Alert Generation
-    if weather_record:
-        logger.info(f"[Benchmark] Alert generation: {warmup} warmup + {n_iterations} measured")
-        for _ in range(warmup): benchmark_alert_generation(weather_record)
-        for i in range(n_iterations):
-            r = benchmark_alert_generation(weather_record); r.extra["iteration"] = i + 1; all_results.append(r)
-
-    # 4. DB Queries
-    logger.info(f"[Benchmark] DB queries: {warmup} warmup + {n_iterations} measured")
-    for _ in range(warmup): _benchmark_db_queries()
-    for i in range(n_iterations):
-        r = _benchmark_db_queries(); r.extra["iteration"] = i + 1; all_results.append(r)
-
-    # 5. API Serialization
-    logger.info(f"[Benchmark] API serialization: {warmup} warmup + {n_iterations} measured")
-    for _ in range(warmup): _benchmark_api_serialization(batch)
-    for i in range(n_iterations):
-        r = _benchmark_api_serialization(batch); r.extra["iteration"] = i + 1; all_results.append(r)
+    _collect("DB queries", lambda: _benchmark_db_queries(monitor_cpu), n_iterations, warmup)
+    _collect("API serialization", lambda: _benchmark_api_serialization(batch, monitor_cpu), n_iterations, warmup)
 
     finished_at = datetime.now().isoformat()
     suite = BenchmarkSuite(
@@ -451,101 +593,36 @@ def run_full_benchmark(n_iterations: int = 10, warmup: int = 2) -> BenchmarkSuit
     return suite
 
 
-def _benchmark_db_queries() -> BenchmarkResult:
-    """Benchmark typical DB query patterns with forced evaluation."""
+def _benchmark_db_queries(monitor_cpu: bool = False) -> BenchmarkResult:
+    """Typical dashboard query pattern, with forced evaluation of every queryset."""
     from ..models import FishBatch, GrowthRecord, FeedLog, WeatherRecord
-    from django.db import connection
 
-    # Enable query logging for this specific connection
-    cursor_was = getattr(connection, 'force_debug_cursor', False)
-    connection.force_debug_cursor = True
-    connection.queries_log.clear() if hasattr(connection, 'queries_log') else None
-
-    gc.collect()
-    mem_before = _get_memory_mb()
-    cpu_monitor = _CPUMonitor(interval=0.01)
-    cpu_monitor.start()
-    start = time.perf_counter()
-
-    try:
-        # Use list() to force query evaluation and prevent lazy loading bugs
+    def _work():
         batches = list(FishBatch.objects.select_related("pond").prefetch_related("growth_records", "feed_logs").all()[:20])
         for b in batches:
             _ = b.latest_biomass_kg
-            
         list(WeatherRecord.objects.order_by("-timestamp")[:14])
         list(GrowthRecord.objects.order_by("-date")[:50])
         list(FeedLog.objects.order_by("-date")[:14])
-        success, error = True, None
-    except Exception as exc:
-        success, error = False, str(exc)[:500]
+        return len(batches)
 
-    elapsed_ms = round((time.perf_counter() - start) * 1000, 3)
-    cpu_percent = cpu_monitor.stop()
-    
-    # Capture stats BEFORE restoring state
-    db_count, db_time_ms = _capture_db_stats()
-    
-    connection.force_debug_cursor = cursor_was
-    gc.collect()
-    mem_after = _get_memory_mb()
-
-    return BenchmarkResult(
-        operation="db_queries", elapsed_ms=elapsed_ms,
-        memory_before_mb=round(mem_before, 2), memory_after_mb=round(mem_after, 2),
-        memory_delta_mb=round(mem_after - mem_before, 2), cpu_percent=cpu_percent,
-        db_query_count=db_count, db_query_time_ms=db_time_ms,
-        timestamp=datetime.now().isoformat(), success=success, error=error,
-        extra={"query_count": db_count},
-    )
+    return _run_measured("db_queries", _work, monitor_cpu=monitor_cpu,
+                         extra_from_result=lambda n: {"batches_loaded": n})
 
 
-def _benchmark_api_serialization(batch) -> BenchmarkResult:
-    """Benchmark DRF serializer performance with forced evaluation."""
-    from django.db import connection
-
-    cursor_was = getattr(connection, 'force_debug_cursor', False)
-    connection.force_debug_cursor = True
-    connection.queries_log.clear() if hasattr(connection, 'queries_log') else None
-
-    gc.collect()
-    mem_before = _get_memory_mb()
-    cpu_monitor = _CPUMonitor(interval=0.01)
-    cpu_monitor.start()
-    start = time.perf_counter()
-    extra = {}
-
-    try:
+def _benchmark_api_serialization(batch, monitor_cpu: bool = False) -> BenchmarkResult:
+    """DRF serializer performance with forced evaluation."""
+    def _work():
         from ..serializers import FishBatchSerializer, GrowthRecordSerializer
         from ..models import FishBatch, GrowthRecord
-
         batches = list(FishBatch.objects.select_related("pond").all()[:10])
         data1 = FishBatchSerializer(batches, many=True).data
-
         records = list(GrowthRecord.objects.order_by("-date")[:20])
         data2 = GrowthRecordSerializer(records, many=True).data
+        return len(data1), len(data2)
 
-        success, error = True, None
-        extra = {"batches_serialized": len(data1), "records_serialized": len(data2)}
-    except Exception as exc:
-        success, error = False, str(exc)[:500]
-
-    elapsed_ms = round((time.perf_counter() - start) * 1000, 3)
-    cpu_percent = cpu_monitor.stop()
-    
-    db_count, db_time_ms = _capture_db_stats()
-    
-    connection.force_debug_cursor = cursor_was
-    gc.collect()
-    mem_after = _get_memory_mb()
-
-    return BenchmarkResult(
-        operation="api_serialization", elapsed_ms=elapsed_ms,
-        memory_before_mb=round(mem_before, 2), memory_after_mb=round(mem_after, 2),
-        memory_delta_mb=round(mem_after - mem_before, 2), cpu_percent=cpu_percent,
-        db_query_count=db_count, db_query_time_ms=db_time_ms,
-        timestamp=datetime.now().isoformat(), success=success, error=error, extra=extra,
-    )
+    return _run_measured("api_serialization", _work, monitor_cpu=monitor_cpu,
+                         extra_from_result=lambda r: {"batches_serialized": r[0], "records_serialized": r[1]})
 
 
 def _save_benchmark_suite(suite: BenchmarkSuite):

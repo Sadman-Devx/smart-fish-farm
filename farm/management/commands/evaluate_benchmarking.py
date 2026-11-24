@@ -41,6 +41,10 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument("--iterations", type=int, default=15)
         parser.add_argument("--warmup", type=int, default=3)
+        parser.add_argument("--cold-iterations", type=int, default=5,
+                            help="Cold-start ML runs (each retrains the models, so keep small).")
+        parser.add_argument("--cpu", action="store_true",
+                            help="Also sample CPU%% in a background thread (distorts sub-ms timings; off by default).")
         parser.add_argument("--out-dir", type=str, default=None)
 
     def handle(self, *args, **opts):
@@ -63,7 +67,8 @@ class Command(BaseCommand):
 
         self.stdout.write(f"[running] Controlled benchmark suite "
                            f"({opts['iterations']} iterations, {opts['warmup']} warmup)...")
-        suite = run_full_benchmark(n_iterations=opts["iterations"], warmup=opts["warmup"])
+        suite = run_full_benchmark(n_iterations=opts["iterations"], warmup=opts["warmup"],
+                                   cold_iterations=opts["cold_iterations"], monitor_cpu=opts["cpu"])
 
         self.stdout.write("[checking] Real production usage stats (get_benchmark_stats_for_paper)...")
         prod_stats = get_benchmark_stats_for_paper()
@@ -71,7 +76,9 @@ class Command(BaseCommand):
         report_path = out_dir / f"benchmarking_report_{ts}.md"
         self._write_report(report_path, suite, prod_stats, opts)
         self.stdout.write(self.style.SUCCESS(f"[saved] {report_path}"))
-        self.stdout.write(f"Summary: {suite.summary}")
+        for op, st in suite.per_operation.items():
+            self.stdout.write(f"  {op:28s} {st['mean_ms']:>9.3f} ± {st['std_ms']:<8.3f} ms  "
+                              f"(n={st['n_success']}/{st['n_runs']}, queries={st['avg_db_queries']})")
 
         failures = [r for r in suite.results if not r.success]
         if failures:
@@ -88,56 +95,53 @@ class Command(BaseCommand):
             f.write(f"**Run date:** {timezone.now().strftime('%Y-%m-%d %H:%M')}\n\n")
             f.write(f"**System:** {suite.system_info}\n\n")
 
-            f.write("## A. Controlled Benchmark (response time, resource utilization)\n\n")
-            f.write(f"Ran {opts['iterations']} measured iterations per operation "
-                    f"(plus {opts['warmup']} warmup iterations to eliminate cold-start bias).\n\n")
+            f.write("## A. Experimental setup\n\n")
+            si = suite.system_info or {}
+            f.write("| Item | Value |\n|---|---|\n")
+            for k in ("cpu_model", "cpu_cores_physical", "cpu_cores_logical", "cpu_freq_mhz", "gpu",
+                      "total_ram_gb", "platform", "python_version", "django_version",
+                      "scikit_learn_version", "numpy_version", "db_backend"):
+                f.write(f"| {k} | {si.get(k, 'n/a')} |\n")
+            f.write(f"| measured iterations / warm-up | {opts['iterations']} / {opts['warmup']} "
+                    f"(cold ML: {opts['cold_iterations']}, no warm-up) |\n")
+            f.write(f"| CPU sampling thread | {'on' if opts['cpu'] else 'off (avoids distorting sub-ms timings)'} |\n")
+            f.write("| ML random seed | 42 (see ml_prediction.RANDOM_SEED) |\n\n")
+            f.write("Timing uses `time.perf_counter()` around the operation only; DB queries are counted with "
+                    "Django `CaptureQueriesContext` (this adds a small logging overhead).\n\n")
 
-            s = suite.summary
-            if not s:
-                f.write("No results collected — likely no FishBatch/WeatherRecord in the "
-                        "database to exercise the benchmarked code paths. Add at least one "
-                        "batch and one weather record, then re-run.\n\n")
+            f.write("## B. Controlled benchmark — per operation (ms, successful runs)\n\n")
+            per_op = suite.per_operation
+            if not per_op:
+                f.write("No results collected — add at least one FishBatch / Pond and re-run.\n\n")
             else:
-                f.write("| Metric | Value |\n|---|---|\n")
-                f.write(f"| Total operations measured | {s['total_operations']} |\n")
-                f.write(f"| Successful | {s['successful']} |\n")
-                f.write(f"| Failed | {s['failed']} |\n")
-                f.write(f"| Average response time | {s['avg_response_ms']} ms |\n")
-                f.write(f"| Median response time | {s['median_response_ms']} ms |\n")
-                f.write(f"| Min / Max | {s['min_response_ms']} / {s['max_response_ms']} ms |\n")
-                f.write(f"| P95 | {s['p95_response_ms']} ms |\n")
-                f.write(f"| P99 | {s['p99_response_ms']} ms |\n\n")
+                f.write("| Operation | n | Mean ± SD | 95 % CI (±) | Median | P95 | P99 | Min–Max | DB queries (mean) | Mem Δ (MB) |\n"
+                        "|---|---|---|---|---|---|---|---|---|---|\n")
+                for op, st in per_op.items():
+                    f.write(f"| {op} | {st['n_success']}/{st['n_runs']} | {st['mean_ms']:.3f} ± {st['std_ms']:.3f} | "
+                            f"{st['ci95_half_width_ms']:.3f} | {st['median_ms']:.3f} | {st['p95_ms']:.3f} | "
+                            f"{st['p99_ms']:.3f} | {st['min_ms']:.3f}–{st['max_ms']:.3f} | "
+                            f"{st['avg_db_queries']} | {st['avg_memory_delta_mb']} |\n")
+                f.write("\nInterpretation notes:\n\n"
+                        "- `ml_prediction_warm` = model served from the 5-minute in-process cache; "
+                        "`ml_prediction_cold` includes training + cross-validation of all candidates.\n"
+                        "- `alert_generation_normal`: no threshold is crossed, so 0 queries is correct and the "
+                        "time is a pure comparison. `alert_generation_abnormal`: alerts are created inside a "
+                        "rolled-back transaction with the e-mail send stubbed — **SMTP latency is not "
+                        "included**, although in production the send is synchronous inside the API request.\n"
+                        "- Operations differ in nature; a pooled average across them is meaningless and is "
+                        "deliberately not reported.\n\n")
+                failed = {op: st for op, st in per_op.items() if st["first_error"]}
+                if failed:
+                    f.write("### Errors\n\n")
+                    for op, st in failed.items():
+                        f.write(f"**{op}** ({st['n_runs'] - st['n_success']}/{st['n_runs']} failed):\n```\n{st['first_error']}\n```\n\n")
 
-                # Per-operation breakdown
-                by_op = {}
-                for r in suite.results:
-                    by_op.setdefault(r.operation, []).append(r)
-                f.write("### Per-operation breakdown\n\n")
-                f.write("| Operation | Runs | Successes | Avg (ms) | Avg Memory Δ (MB) | Avg DB Queries |\n|---|---|---|---|---|---|\n")
-                for op, results in by_op.items():
-                    times = [r.elapsed_ms for r in results if r.success]
-                    mem = [r.memory_delta_mb for r in results if hasattr(r, "memory_delta_mb") and r.success]
-                    queries = [r.db_query_count for r in results if hasattr(r, "db_query_count") and r.success]
-                    n_success = sum(1 for r in results if r.success)
-                    avg_t = round(sum(times) / len(times), 2) if times else 0
-                    avg_m = round(sum(mem) / len(mem), 3) if mem else "N/A"
-                    avg_q = round(sum(queries) / len(queries), 1) if queries else "N/A"
-                    f.write(f"| {op} | {len(results)} | {n_success}/{len(results)} | {avg_t} | {avg_m} | {avg_q} |\n")
-
-                failed_ops = {op: results for op, results in by_op.items() if any(not r.success for r in results)}
-                if failed_ops:
-                    f.write("\n### Sample errors from failed operations\n\n")
-                    for op, results in failed_ops.items():
-                        failures = [r for r in results if not r.success]
-                        sample_error = failures[0].error if failures[0].error else "(no error message captured)"
-                        f.write(f"**{op}** ({len(failures)}/{len(results)} failed):\n```\n{sample_error}\n```\n\n")
-
-            f.write("\n## B. Real Production Usage Stats\n\n")
+            f.write("\n## C. Real Production Usage Stats\n\n")
             if prod_stats.get("no_data"):
                 f.write("No `PerformanceLog` entries found — this means the `benchmark_view` "
                         "decorator (in `farm/services/benchmarking.py`) hasn't been applied to "
-                        "live views yet, or the app hasn't received real traffic. Section A "
-                        "above (controlled benchmark) is the primary evidence for the paper in "
+                        "live views yet, or the app hasn't received real traffic. Section "
+                        "B above (controlled benchmark) is the primary evidence for the paper in "
                         "the meantime. To populate this section: apply `@benchmark_view` to key "
                         "view functions and let the app run under normal/real usage for a "
                         "while, then re-run this command.\n\n")
@@ -148,8 +152,8 @@ class Command(BaseCommand):
                 f.write("```\n\n")
 
             f.write("## Notes for the paper\n\n")
-            f.write("- Section A gives controlled, reproducible latency figures suitable for a "
+            f.write("- Section B gives controlled, reproducible latency figures suitable for a "
                     "'Performance Testing' subsection (point #16) — response time, P95/P99 "
                     "tail latency, and per-operation memory/DB-query cost.\n")
-            f.write("- Section B (if populated) gives real-world evidence of production "
+            f.write("- Section C (if populated) gives real-world evidence of production "
                     "behavior, strengthening the benchmarking module claim (point #11).\n")

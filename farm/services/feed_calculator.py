@@ -25,6 +25,16 @@ Feed formula
                           × temperature_factor(ambient_temp)
                           × size_factor(current_avg_weight_g)
 
+Two DIFFERENT temperature effects are applied (do not confuse them):
+  * feeding_rate_pct(T_water)  — baseline rate (% of biomass/day) from the
+                                 FeedingProfile whose band contains the WATER
+                                 temperature;
+  * temperature_factor(T_ambient) — appetite multiplier chosen from the AMBIENT
+                                 (air) temperature.
+Both use the same water/air value when only one temperature is available.
+Bands are half-open [min, max) everywhere (a value on a boundary belongs to the
+UPPER band); the top-most profile also includes its own max.
+
 The size_factor was added after a literature-benchmarked simulation
 (research/feed_recommendation_eval/) showed the temperature-only formula
 over-feeds fish once they grow past ~150g (implied FCR ~2.6 vs. a
@@ -49,6 +59,22 @@ logger = logging.getLogger(__name__)
 DEFAULT_FEED_RATE_PCT: float = 3.0   # fallback when NO profiles match the temp
 DEFAULT_TEMP_C: float        = 26.0  # fallback when no weather data at all
 
+# ── Model parameters (single source of truth; used by the sensitivity analysis) ──
+# Order matches the bands in _temperature_factor / _size_factor below.
+TEMP_FACTORS: tuple = (0.10, 0.40, 0.70, 1.00, 0.90)          # <18, <22, <26, <=30, >30 °C
+SIZE_FACTORS: tuple = (3.75, 2.0, 1.25, 1.0, 0.5, 0.3)        # <5, <20, <50, <150, <300, >=300 g
+
+# Provenance of each parameter, for the paper (Methodology). Be honest: none of
+# these are calibrated against Bangladeshi farm data; they are engineering
+# approximations, and the ±20 % sensitivity analysis quantifies their impact.
+PARAMETER_PROVENANCE = {
+    "profile_rates": "Default FeedingProfile rates (1.5-4.0 % BW/day): engineering approximation, "
+                     "not calibrated; editable per farm in the database.",
+    "TEMP_FACTORS":  "Appetite multiplier by temperature band: engineering approximation, not calibrated.",
+    "SIZE_FACTORS":  "Size multiplier: engineering approximation consistent with the qualitative guidance "
+                     "that feeding rate (% BW) falls as fish grow; not a peer-reviewed table.",
+}
+
 # Cache key for FeedingProfiles (they rarely change)
 _PROFILE_CACHE_KEY = "feeding_profiles_all"
 _PROFILE_CACHE_TIMEOUT = 3600  # 1 hour
@@ -66,52 +92,67 @@ def _safe_float(value, default: float = 0.0) -> float:
         return default
 
 
+def select_profile_rate(water_temp: float, profiles) -> float | None:
+    """
+    Pure function: pick the feeding rate (% of biomass/day) for *water_temp*.
+
+    *profiles* is an iterable of (min_temp_c, max_temp_c, rate_pct).
+    Bands are half-open [min, max); the top-most band also includes its max.
+    If several bands match, the narrowest one wins. If none matches, returns
+    DEFAULT_FEED_RATE_PCT. Returns None only when *profiles* is empty.
+
+    (Previously bands were closed on both ends and the FIRST match was taken,
+    so a value exactly on a boundary — e.g. 22 °C — silently got the LOWER
+    band's rate, contradicting _temperature_factor() which puts it in the
+    upper band, and the "tightest" comment in the old code was never true.)
+    """
+    profiles = list(profiles)
+    if not profiles:
+        return None
+    top_max = max(p[1] for p in profiles)
+    matches = [p for p in profiles
+               if p[0] <= water_temp < p[1] or (water_temp == p[1] == top_max)]
+    if matches:
+        return float(min(matches, key=lambda p: p[1] - p[0])[2])
+    return DEFAULT_FEED_RATE_PCT
+
+
 def _get_cached_profile_rate(water_temp: float) -> float | None:
     """
     Fetch feeding rate from cache/DB.
     Prevents N+1 queries when calculating feed for multiple batches on dashboard.
-    
+
     Returns None ONLY if there are absolutely no FeedingProfiles in the database.
     Returns DEFAULT_FEED_RATE_PCT if profiles exist but none match the temperature.
     """
     profiles = cache.get(_PROFILE_CACHE_KEY)
-    
+
     if profiles is None:
         profiles = list(FeedingProfile.objects.all())
         cache.set(_PROFILE_CACHE_KEY, profiles, timeout=_PROFILE_CACHE_TIMEOUT)
-    
-    # ✅ CRITICAL FIX: If the database has NO profiles at all, return None
-    if not profiles:
-        return None
-    
-    # Find matching profile in memory (fast, since list is tiny)
-    matching = [
-        p for p in profiles 
-        if _safe_float(p.min_temp_c) <= water_temp <= _safe_float(p.max_temp_c)
-    ]
-    
-    if matching:
-        # Return the tightest fitting profile's rate
-        return _safe_float(matching[0].feeding_rate_pct, DEFAULT_FEED_RATE_PCT)
-        
-    # Profiles exist, but none match this specific water_temp. Use safe default.
-    return DEFAULT_FEED_RATE_PCT
+
+    return select_profile_rate(
+        water_temp,
+        [(_safe_float(p.min_temp_c), _safe_float(p.max_temp_c),
+          _safe_float(p.feeding_rate_pct, DEFAULT_FEED_RATE_PCT)) for p in profiles],
+    )
 
 
-def _temperature_factor(temp_c: float) -> float:
+def _temperature_factor(temp_c: float, factors: tuple = TEMP_FACTORS) -> float:
     """
     Appetite multiplier applied on top of the profile feeding rate.
       < 18°C  → 0.10  |  18–21°C → 0.40  |  22–25°C → 0.70
       26–30°C → 1.00  |  > 30°C  → 0.90
+    (*factors* only exists so the sensitivity analysis can perturb the table.)
     """
-    if temp_c < 18: return 0.10
-    if temp_c < 22: return 0.40
-    if temp_c < 26: return 0.70
-    if temp_c <= 30: return 1.00
-    return 0.90
+    if temp_c < 18: return factors[0]
+    if temp_c < 22: return factors[1]
+    if temp_c < 26: return factors[2]
+    if temp_c <= 30: return factors[3]
+    return factors[4]
 
 
-def _size_factor(avg_weight_g: float) -> float:
+def _size_factor(avg_weight_g: float, factors: tuple = SIZE_FACTORS) -> float:
     """
     Fish-size multiplier applied on top of the temperature-based feeding rate.
 
@@ -142,16 +183,16 @@ def _size_factor(avg_weight_g: float) -> float:
     if w <= 0:
         return 1.0  # unknown weight — don't distort the recommendation
     if w < 5:
-        return 3.75
+        return factors[0]
     if w < 20:
-        return 2.0
+        return factors[1]
     if w < 50:
-        return 1.25
+        return factors[2]
     if w < 150:
-        return 1.0
+        return factors[3]
     if w < 300:
-        return 0.5
-    return 0.3
+        return factors[4]
+    return factors[5]
 
 
 # ── স্তর ১: Auto-Generate Feeding Profiles ───────────────────────────────────

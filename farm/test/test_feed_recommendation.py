@@ -43,7 +43,10 @@ from farm.models import (
     DailyWeather, FeedingProfile, FeedLog, FishBatch,
     Pond, WeatherRecord,
 )
-from farm.services.feed_calculator import smart_feed_kg_for_batch
+from farm.services.feed_calculator import (
+    DEFAULT_FEED_RATE_PCT, SIZE_FACTORS, TEMP_FACTORS,
+    _size_factor, _temperature_factor, select_profile_rate, smart_feed_kg_for_batch,
+)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -427,7 +430,12 @@ class DashboardRecommendedFeedTests(TestCase):
 
     def test_recommended_today_matches_manual_calculation(self):
         """
-        FIX-B: 300 kg biomass × 3% rate × 1.0 factor (at 26°C) = 9.00 kg.
+        FIX-B: 300 kg biomass × 3% rate × 1.0 temperature factor (at 26°C)
+        × size factor for 150 g fish (0.5) = 4.50 kg.
+
+        (This test originally expected 9.00 kg; that predates the size-based
+        feeding adjustment. The expected value is now derived from _size_factor
+        so the test documents the intended formula.)
 
         Root-cause of the stubborn 6.3 result:
         ─────────────────────────────────────────────────────────────────
@@ -447,11 +455,12 @@ class DashboardRecommendedFeedTests(TestCase):
         with patch("farm.views.get_or_update_daily_weather", return_value=None):
             resp = self._dashboard()
         recommended = resp.context["recommended_feed_today_kg"]
+        expected = 300 * 0.03 * 1.0 * _size_factor(150.0)
         self.assertAlmostEqual(
-            recommended, 9.0, delta=0.5,
+            recommended, expected, delta=0.05,
             msg=(
-                f"Expected ~9.0 kg (300kg × 3% × 1.0) but got {recommended}. "
-                "Check FeedingProfile rate or temperature factor."
+                f"Expected {expected} kg (300kg × 3% × 1.0 × size_factor(150 g)) "
+                f"but got {recommended}. Check FeedingProfile rate or factors."
             ),
         )
 
@@ -524,3 +533,64 @@ class DashboardTemplateTests(TestCase):
             "Recommended: 0.00 kg", content,
             "KPI card must not show 'Recommended: 0.00 kg' when a FeedingProfile is set",
         )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Pure-function tests: profile band selection and factor tables
+# ─────────────────────────────────────────────────────────────────────────────
+
+DEFAULT_BANDS = [(18, 22, 1.5), (22, 26, 3.0), (26, 30, 4.0), (30, 34, 3.0), (34, 38, 2.0)]
+
+
+class SelectProfileRateTests(TestCase):
+    """Bands are half-open [min, max); a boundary value belongs to the UPPER band."""
+
+    def test_boundary_belongs_to_upper_band(self):
+        self.assertEqual(select_profile_rate(22.0, DEFAULT_BANDS), 3.0)   # was 1.5 (lower band)
+        self.assertEqual(select_profile_rate(26.0, DEFAULT_BANDS), 4.0)
+        self.assertEqual(select_profile_rate(30.0, DEFAULT_BANDS), 3.0)
+
+    def test_lower_bound_of_bottom_band_is_inclusive(self):
+        self.assertEqual(select_profile_rate(18.0, DEFAULT_BANDS), 1.5)
+
+    def test_top_of_top_band_is_inclusive(self):
+        self.assertEqual(select_profile_rate(38.0, DEFAULT_BANDS), 2.0)
+
+    def test_inside_band(self):
+        self.assertEqual(select_profile_rate(24.0, DEFAULT_BANDS), 3.0)
+        self.assertEqual(select_profile_rate(28.0, DEFAULT_BANDS), 4.0)
+
+    def test_out_of_range_uses_default(self):
+        self.assertEqual(select_profile_rate(10.0, DEFAULT_BANDS), DEFAULT_FEED_RATE_PCT)
+        self.assertEqual(select_profile_rate(40.0, DEFAULT_BANDS), DEFAULT_FEED_RATE_PCT)
+
+    def test_empty_profiles_returns_none(self):
+        self.assertIsNone(select_profile_rate(26.0, []))
+
+    def test_narrowest_overlapping_band_wins(self):
+        bands = [(18, 35, 3.0), (26, 30, 4.0)]
+        self.assertEqual(select_profile_rate(27.0, bands), 4.0)
+        self.assertEqual(select_profile_rate(20.0, bands), 3.0)
+
+
+class FactorTableTests(TestCase):
+    """Default tables must reproduce the documented bands; custom tables must be honoured."""
+
+    def test_default_temperature_factors(self):
+        cases = {10: 0.10, 18: 0.40, 21.9: 0.40, 22: 0.70, 25.9: 0.70, 26: 1.0, 30: 1.0, 30.1: 0.90}
+        for t, f in cases.items():
+            self.assertEqual(_temperature_factor(t), f, f"T={t}")
+
+    def test_default_size_factors(self):
+        cases = {2: 3.75, 5: 2.0, 20: 1.25, 50: 1.0, 149.9: 1.0, 150: 0.5, 299.9: 0.5, 300: 0.3}
+        for w, f in cases.items():
+            self.assertEqual(_size_factor(w), f, f"w={w}")
+
+    def test_custom_tables_are_used(self):
+        self.assertEqual(_temperature_factor(26, tuple(f * 1.2 for f in TEMP_FACTORS)), TEMP_FACTORS[3] * 1.2)
+        self.assertEqual(_size_factor(100, tuple(f * 0.8 for f in SIZE_FACTORS)), SIZE_FACTORS[3] * 0.8)
+
+    def test_size_factor_never_increases_with_weight(self):
+        weights = [1, 4.9, 5, 19.9, 20, 49.9, 50, 149.9, 150, 299.9, 300, 800]
+        factors = [_size_factor(w) for w in weights]
+        self.assertEqual(factors, sorted(factors, reverse=True))

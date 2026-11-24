@@ -35,11 +35,14 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 # ── Gemini model fallback list ────────────────────────────────────────────────
+# "-preview" ID was retired by Google and gemma-3-27b-it cannot take images,
+# so both were removed (they only produced errors in the fallback chain).
 GEMINI_MODELS = [
     "models/gemini-2.5-flash",
-    "models/gemini-2.5-flash-lite-preview",
-    "models/gemma-3-27b-it",
+    "models/gemini-2.5-flash-lite",
 ]
+# Models used by `evaluate_disease_diagnosis` (same list: evaluation = production).
+EVAL_MODELS = list(GEMINI_MODELS)
 
 # ── Disease response format per language ──────────────────────────────────────
 DISEASE_FORMAT = {
@@ -202,11 +205,10 @@ def extract_disease_name(text: str) -> str:
 
 def is_disease_reply(text: str) -> bool:
     """Return True if the AI reply looks like a disease diagnosis."""
-    return bool(
-        '🔍' in text or '💊' in text or '🦠' in text
-        or 'চিকিৎসা' in text.lower()
-        or 'treatment' in text.lower()
-    )
+    # Only the structured-format markers count. The bare words "treatment" /
+    # "চিকিৎসা" used to match ordinary advice ("water treatment"), which logged
+    # false DiseaseLog rows and could raise false recurring-disease alerts.
+    return bool('🔍' in text or '💊' in text or '🦠' in text)
 
 
 def save_disease_log_and_check_recurring(request, reply_text, species, severity):

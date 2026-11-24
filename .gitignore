@@ -3,7 +3,7 @@
 **/__pycache__/
 *.py[cod]
 db.sqlite3
-celerybeat-schedule
+celerybeat-schedule*
 .pytest_cache/
 .mypy_cache/
 staticfiles/
@@ -11,3 +11,19 @@ research/water_quality_ml/*.pkl
 research/disease_diagnosis_eval/test_images/
 research/disease_diagnosis_eval/results/
 scripts/results/
+
+# editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# generated evaluation output (re-created by `manage.py evaluate_*`; stale
+# copies in git were a source of wrong numbers in the paper)
+research/*/results/
+research/**/results/
+
+# local databases / logs
+*.sqlite3
+*.log
+

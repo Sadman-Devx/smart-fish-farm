@@ -674,11 +674,12 @@ def run_benchmark_view(request):
     try:
         n_iter = int(request.POST.get("iterations", 10))
         n_iter = max(3, min(n_iter, 50))
-        suite  = run_full_benchmark(n_iterations=n_iter)
+        # cold_iterations=2: every cold ML run retrains the models (~seconds), keep the web request short.
+        suite  = run_full_benchmark(n_iterations=n_iter, cold_iterations=2)
         messages.success(
             request,
-            f"✅ Benchmark complete — {len(suite.results)} operations measured. "
-            f"Avg response: {suite.summary.get('avg_response_ms', 0):.1f} ms",
+            f"✅ Benchmark complete — {len(suite.results)} measurements across "
+            f"{len(suite.per_operation)} operations (per-operation statistics below).",
         )
     except Exception as e:
         messages.error(request, f"Benchmark failed: {e}")

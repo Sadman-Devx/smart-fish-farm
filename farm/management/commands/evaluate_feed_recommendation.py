@@ -53,7 +53,8 @@ from __future__ import annotations
 
 import csv
 import math
-from datetime import date, timedelta
+import random
+import statistics
 from pathlib import Path
 
 from django.conf import settings
@@ -61,11 +62,16 @@ from django.core.management.base import BaseCommand
 from django.utils import timezone
 
 from farm.models import FishBatch, FeedLog, GrowthRecord
+from farm.models import FeedingProfile
 from farm.services.feed_calculator import (
+    PARAMETER_PROVENANCE,
+    SIZE_FACTORS,
+    TEMP_FACTORS,
     _get_cached_profile_rate,
     _temperature_factor,
     _size_factor,
     ensure_default_feeding_profiles,
+    select_profile_rate,
     smart_feed_kg_for_batch,
 )
 
@@ -86,6 +92,149 @@ GROWTH_CURVE_G = [(0, 5), (30, 25), (60, 60), (90, 110), (120, 170), (150, 230),
 # (sinusoidal: warmest ~Apr-May, coolest ~Jan), assuming stocking on day-of-year 90 (~April 1).
 SIM_STOCKING_DOY = 90
 
+SENSITIVITY_DELTA = 0.20          # ±20 % (reviewer request)
+MONTE_CARLO_N = 1000
+MONTE_CARLO_SEED = 42
+CHECKPOINT_DAYS = [30, 60, 90, 120, 150, 180]
+
+
+def weight_at_day(day: int) -> float:
+    for (d0, w0), (d1, w1) in zip(GROWTH_CURVE_G, GROWTH_CURVE_G[1:]):
+        if d0 <= day <= d1:
+            t = (day - d0) / (d1 - d0) if d1 != d0 else 0
+            return w0 + t * (w1 - w0)
+    return GROWTH_CURVE_G[-1][1]
+
+
+def temp_at_day(day: int) -> float:
+    doy = (SIM_STOCKING_DOY + day) % 365
+    # Warmest ~day 110 (mid-April/May), coolest ~day 290 (mid-Jan): amplitude tuned
+    # to a representative Bangladesh pond range (~20°C winter low to ~32°C summer high).
+    return 26 + 6 * math.sin(2 * math.pi * (doy - 110) / 365)
+
+
+def simulate_grow_out(profiles, temp_factors=TEMP_FACTORS, size_factors=SIZE_FACTORS,
+                      round_feed=True, select=select_profile_rate):
+    """
+    Pure (DB-free) 180-day simulation of the PRODUCTION feeding formula.
+    *profiles* = [(min_temp, max_temp, rate_pct), ...]. Returns (rows, summary).
+    ``round_feed=True`` reproduces the historical per-day rounding to 3 d.p.;
+    sensitivity runs use False so tiny perturbations are not lost to rounding.
+    """
+    rows, total_feed_kg = [], 0.0
+    for day in range(SIM_DAYS + 1):
+        weight_g = weight_at_day(day)
+        survival = 1.0 - (1.0 - SIM_SURVIVAL_RATE_AT_HARVEST) * (day / SIM_DAYS)
+        surviving_count = round(SIM_INITIAL_COUNT * survival)
+        biomass_kg = surviving_count * weight_g / 1000.0
+        water_temp = round(temp_at_day(day), 1)
+
+        rate_pct = select(water_temp, profiles)
+        tf = _temperature_factor(water_temp, temp_factors)
+        sf = _size_factor(weight_g, size_factors)
+        feed_kg = biomass_kg * (rate_pct or 0) / 100.0 * tf * sf if rate_pct else 0.0
+        if round_feed:
+            feed_kg = round(feed_kg, 3)
+        total_feed_kg += feed_kg
+        rows.append({
+            "day": day, "weight_g": round(weight_g, 1), "surviving_count": surviving_count,
+            "biomass_kg": round(biomass_kg, 2), "water_temp_c": water_temp, "feed_kg": feed_kg,
+            "rate_pct": rate_pct, "temp_factor": tf, "size_factor": sf,
+        })
+
+    initial_weight_g, final_weight_g = GROWTH_CURVE_G[0][1], GROWTH_CURVE_G[-1][1]
+    final_count = round(SIM_INITIAL_COUNT * SIM_SURVIVAL_RATE_AT_HARVEST)
+    weight_gain_kg = (final_count * final_weight_g - SIM_INITIAL_COUNT * initial_weight_g) / 1000.0
+    implied_fcr = total_feed_kg / weight_gain_kg if weight_gain_kg > 0 else float("nan")
+    return rows, {
+        "total_feed_kg": round(total_feed_kg, 1), "weight_gain_kg": round(weight_gain_kg, 1),
+        "implied_fcr": implied_fcr, "final_count": final_count,
+    }
+
+
+def legacy_select_profile_rate(water_temp, profiles):
+    """The PREVIOUS band logic (closed bands, first match) — kept only to quantify the boundary fix."""
+    if not profiles:
+        return None
+    for lo, hi, rate in profiles:
+        if lo <= water_temp <= hi:
+            return float(rate)
+    return 3.0
+
+
+def _fcr(profiles, tf, sf):
+    return simulate_grow_out(profiles, tf, sf, round_feed=False)[1]["implied_fcr"]
+
+
+def run_parameter_sensitivity(profiles, delta=SENSITIVITY_DELTA):
+    """
+    One-at-a-time ±delta perturbation of every parameter + group-wise and
+    all-at-once (Monte Carlo) perturbation. Returns a dict (see keys below).
+    """
+    base = _fcr(profiles, TEMP_FACTORS, SIZE_FACTORS)
+    rows = []
+
+    def add(group, label, lo, hi):
+        rows.append({"group": group, "parameter": label, "fcr_minus": lo, "fcr_plus": hi,
+                     "fcr_base": base, "swing": abs(hi - lo)})
+
+    for i, (lo_t, hi_t, r) in enumerate(profiles):
+        def with_rate(k):
+            ps = [list(x) for x in profiles]; ps[i][2] = r * k
+            return [tuple(x) for x in ps]
+        add("profile rate", f"rate {lo_t:g}-{hi_t:g} °C ({r:g} %)",
+            _fcr(with_rate(1 - delta), TEMP_FACTORS, SIZE_FACTORS),
+            _fcr(with_rate(1 + delta), TEMP_FACTORS, SIZE_FACTORS))
+    t_labels = ["<18 °C", "18-22 °C", "22-26 °C", "26-30 °C", ">30 °C"]
+    for i, lab in enumerate(t_labels):
+        def tf_k(k):
+            t = list(TEMP_FACTORS); t[i] *= k; return tuple(t)
+        add("temperature factor", f"TF {lab} ({TEMP_FACTORS[i]:g})",
+            _fcr(profiles, tf_k(1 - delta), SIZE_FACTORS), _fcr(profiles, tf_k(1 + delta), SIZE_FACTORS))
+    s_labels = ["<5 g", "5-20 g", "20-50 g", "50-150 g", "150-300 g", ">=300 g"]
+    for i, lab in enumerate(s_labels):
+        def sf_k(k):
+            t = list(SIZE_FACTORS); t[i] *= k; return tuple(t)
+        add("size factor", f"SF {lab} ({SIZE_FACTORS[i]:g})",
+            _fcr(profiles, TEMP_FACTORS, sf_k(1 - delta)), _fcr(profiles, TEMP_FACTORS, sf_k(1 + delta)))
+
+    groups = {}
+    for name, fn in (
+        ("all profile rates", lambda k: ([(a, b, c * k) for a, b, c in profiles], TEMP_FACTORS, SIZE_FACTORS)),
+        ("all temperature factors", lambda k: (profiles, tuple(x * k for x in TEMP_FACTORS), SIZE_FACTORS)),
+        ("all size factors", lambda k: (profiles, TEMP_FACTORS, tuple(x * k for x in SIZE_FACTORS))),
+    ):
+        groups[name] = (_fcr(*fn(1 - delta)), _fcr(*fn(1 + delta)))
+
+    rng = random.Random(MONTE_CARLO_SEED)
+    draws = []
+    for _ in range(MONTE_CARLO_N):
+        ps = [(a, b, c * rng.uniform(1 - delta, 1 + delta)) for a, b, c in profiles]
+        tf = tuple(x * rng.uniform(1 - delta, 1 + delta) for x in TEMP_FACTORS)
+        sf = tuple(x * rng.uniform(1 - delta, 1 + delta) for x in SIZE_FACTORS)
+        draws.append(_fcr(ps, tf, sf))
+    draws.sort()
+    q = lambda p_: draws[min(len(draws) - 1, int(p_ * len(draws)))]
+    mc = {
+        "n": MONTE_CARLO_N, "seed": MONTE_CARLO_SEED, "mean": statistics.mean(draws), "std": statistics.stdev(draws),
+        "p2_5": q(0.025), "p97_5": q(0.975), "min": draws[0], "max": draws[-1],
+        "frac_in_lit_range": sum(LITERATURE_FCR_MIN <= d <= LITERATURE_FCR_MAX for d in draws) / len(draws),
+        "frac_in_bd_range": sum(LITERATURE_FCR_TYPICAL_BD_TILAPIA[0] <= d <= LITERATURE_FCR_TYPICAL_BD_TILAPIA[1]
+                                for d in draws) / len(draws),
+    }
+    rows.sort(key=lambda r: -r["swing"])
+    return {"base_fcr": base, "delta": delta, "one_at_a_time": rows, "groups": groups, "monte_carlo": mc}
+
+
+def decomposition_rows(sim_rows):
+    """Why does feed-as-%-of-biomass change over time? rate x TF x SF at checkpoint days."""
+    out = []
+    for r in sim_rows:
+        if r["day"] in CHECKPOINT_DAYS:
+            eff = (r["rate_pct"] or 0) * r["temp_factor"] * r["size_factor"]
+            out.append({**r, "effective_pct": round(eff, 3)})
+    return out
+
 
 class Command(BaseCommand):
     help = "Evaluate the Smart Feed Calculator against real farm data and a literature-benchmarked simulation."
@@ -105,6 +254,11 @@ class Command(BaseCommand):
         sensitivity_rows = self._run_sensitivity_check()
         real_data = self._run_real_data_check()
         sim_rows, sim_summary = self._run_simulation()
+        profiles = [(float(p.min_temp_c), float(p.max_temp_c), float(p.feeding_rate_pct))
+                    for p in FeedingProfile.objects.all()]
+        sensitivity = run_parameter_sensitivity(profiles)
+        _, legacy_summary = simulate_grow_out(profiles, select=legacy_select_profile_rate)
+        decomposition = decomposition_rows(sim_rows)
 
         # ── Write CSVs ───────────────────────────────────────────────────────
         sens_csv = out_dir / f"feed_eval_sensitivity_{ts}.csv"
@@ -115,16 +269,33 @@ class Command(BaseCommand):
 
         sim_csv = out_dir / f"feed_eval_simulation_{ts}.csv"
         with open(sim_csv, "w", newline="", encoding="utf-8") as f:
-            w = csv.DictWriter(f, fieldnames=["day", "weight_g", "surviving_count", "biomass_kg", "water_temp_c", "feed_kg"])
+            w = csv.DictWriter(f, fieldnames=["day", "weight_g", "surviving_count", "biomass_kg", "water_temp_c",
+                                              "rate_pct", "temp_factor", "size_factor", "feed_kg"])
             w.writeheader()
             w.writerows(sim_rows)
 
+        param_csv = out_dir / f"feed_eval_param_sensitivity_{ts}.csv"
+        with open(param_csv, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=["group", "parameter", "fcr_minus", "fcr_plus", "fcr_base", "swing"])
+            w.writeheader()
+            w.writerows(sensitivity["one_at_a_time"])
+
+        figures = self._make_figures(out_dir, ts, sim_rows, sensitivity)
         report_path = out_dir / f"feed_eval_report_{ts}.md"
-        self._write_report(report_path, sensitivity_rows, real_data, sim_summary)
+        self._write_report(report_path, sensitivity_rows, real_data, sim_summary,
+                           sensitivity=sensitivity, legacy_summary=legacy_summary,
+                           decomposition=decomposition, figures=figures, profiles=profiles)
 
         self.stdout.write(self.style.SUCCESS(f"[saved] {sens_csv}"))
         self.stdout.write(self.style.SUCCESS(f"[saved] {sim_csv}"))
+        self.stdout.write(self.style.SUCCESS(f"[saved] {param_csv}"))
+        for fp in figures.values():
+            self.stdout.write(self.style.SUCCESS(f"[saved] {fp}"))
         self.stdout.write(self.style.SUCCESS(f"[saved] {report_path}"))
+        mc = sensitivity["monte_carlo"]
+        self.stdout.write(f"±{SENSITIVITY_DELTA:.0%} sensitivity: Monte-Carlo FCR {mc['mean']:.2f} ± {mc['std']:.2f} "
+                          f"(95 % interval {mc['p2_5']:.2f}-{mc['p97_5']:.2f}); "
+                          f"legacy band logic FCR {legacy_summary['implied_fcr']:.2f}")
         self.stdout.write(f"\nSimulated implied FCR: {sim_summary['implied_fcr']:.2f} "
                            f"(literature range: {LITERATURE_FCR_MIN}-{LITERATURE_FCR_MAX})")
         if real_data["batches_with_overrides"]:
@@ -227,56 +398,71 @@ class Command(BaseCommand):
         return result
 
     # ── C. Literature-benchmarked simulation ────────────────────────────────
-    def _weight_at_day(self, day: int) -> float:
-        for (d0, w0), (d1, w1) in zip(GROWTH_CURVE_G, GROWTH_CURVE_G[1:]):
-            if d0 <= day <= d1:
-                t = (day - d0) / (d1 - d0) if d1 != d0 else 0
-                return w0 + t * (w1 - w0)
-        return GROWTH_CURVE_G[-1][1]
-
-    def _temp_at_day(self, day: int) -> float:
-        doy = (SIM_STOCKING_DOY + day) % 365
-        # Warmest ~day 110 (mid-April/May), coolest ~day 290 (mid-Jan): amplitude tuned
-        # to a representative Bangladesh pond range (~20°C winter low to ~32°C summer high).
-        return 26 + 6 * math.sin(2 * math.pi * (doy - 110) / 365)
-
     def _run_simulation(self):
-        rows = []
-        total_feed_kg = 0.0
-        for day in range(SIM_DAYS + 1):
-            weight_g = self._weight_at_day(day)
-            survival = 1.0 - (1.0 - SIM_SURVIVAL_RATE_AT_HARVEST) * (day / SIM_DAYS)
-            surviving_count = round(SIM_INITIAL_COUNT * survival)
-            biomass_kg = surviving_count * weight_g / 1000.0
-            water_temp = round(self._temp_at_day(day), 1)
-
-            rate_pct = _get_cached_profile_rate(water_temp)
-            temp_factor = _temperature_factor(water_temp)
-            sz_factor = _size_factor(weight_g)
-            feed_kg = round(biomass_kg * (rate_pct or 0) / 100.0 * temp_factor * sz_factor, 3) if rate_pct else 0.0
-            total_feed_kg += feed_kg
-
-            rows.append({
-                "day": day, "weight_g": round(weight_g, 1), "surviving_count": surviving_count,
-                "biomass_kg": round(biomass_kg, 2), "water_temp_c": water_temp, "feed_kg": feed_kg,
-            })
-
-        initial_weight_g = GROWTH_CURVE_G[0][1]
-        final_weight_g = GROWTH_CURVE_G[-1][1]
-        final_count = round(SIM_INITIAL_COUNT * SIM_SURVIVAL_RATE_AT_HARVEST)
-        weight_gain_kg = (final_count * final_weight_g - SIM_INITIAL_COUNT * initial_weight_g) / 1000.0
-        implied_fcr = total_feed_kg / weight_gain_kg if weight_gain_kg > 0 else float("nan")
-
-        summary = {
-            "total_feed_kg": round(total_feed_kg, 1),
-            "weight_gain_kg": round(weight_gain_kg, 1),
-            "implied_fcr": implied_fcr,
-            "final_count": final_count,
-        }
+        """Simulation with the profiles currently stored in the database (= production behaviour)."""
+        profiles = [(float(p.min_temp_c), float(p.max_temp_c), float(p.feeding_rate_pct))
+                    for p in FeedingProfile.objects.all()]
+        rows, summary = simulate_grow_out(profiles)
         return rows, summary
 
+    # ── Figures (300 dpi, >= 8 pt text, no stretching) ──────────────────────
+    def _make_figures(self, out_dir, ts, sim_rows, sens):
+        try:
+            import matplotlib
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+        except ImportError:
+            self.stdout.write(self.style.WARNING("matplotlib not installed — skipping figures "
+                                                 "(pip install matplotlib)."))
+            return {}
+        plt.rcParams.update({"font.size": 9, "axes.labelsize": 9, "axes.titlesize": 9,
+                             "legend.fontsize": 8, "xtick.labelsize": 8, "ytick.labelsize": 8,
+                             "font.family": "DejaVu Sans"})
+        out = {}
+
+        days = [r["day"] for r in sim_rows]
+        cum_feed, c = [], 0.0
+        for r in sim_rows:
+            c += r["feed_kg"]; cum_feed.append(c)
+        cum_gain = [(r["surviving_count"] * r["weight_g"] - SIM_INITIAL_COUNT * GROWTH_CURVE_G[0][1]) / 1000.0
+                    for r in sim_rows]
+        cum_fcr = [f / g if g > 1 else float("nan") for f, g in zip(cum_feed, cum_gain)]
+
+        fig, ax = plt.subplots(2, 2, figsize=(7.0, 5.4), dpi=300)
+        ax[0][0].plot(days, [r["weight_g"] for r in sim_rows], color="#1f77b4")
+        ax[0][0].set_ylabel("Mean fish weight (g)"); ax[0][0].set_title("(a) Growth curve")
+        ax[0][1].plot(days, [r["water_temp_c"] for r in sim_rows], color="#d62728")
+        ax[0][1].set_ylabel("Water temperature (°C)"); ax[0][1].set_title("(b) Seasonal temperature")
+        ax[1][0].plot(days, [r["feed_kg"] for r in sim_rows], color="#2ca02c")
+        ax[1][0].set_ylabel("Daily feed (kg)"); ax[1][0].set_title("(c) Recommended daily feed")
+        ax[1][1].plot(days, cum_fcr, color="#9467bd")
+        ax[1][1].axhspan(LITERATURE_FCR_MIN, LITERATURE_FCR_MAX, color="grey", alpha=0.15, label="Literature 1.2-2.0")
+        ax[1][1].axhspan(*LITERATURE_FCR_TYPICAL_BD_TILAPIA, color="orange", alpha=0.20, label="BD tilapia 1.70-1.97")
+        ax[1][1].set_ylim(0, 4); ax[1][1].set_ylabel("Cumulative FCR"); ax[1][1].set_title("(d) Implied FCR")
+        ax[1][1].legend(loc="upper right", frameon=False)
+        for a_ in ax.flat:
+            a_.set_xlabel("Day of grow-out"); a_.grid(alpha=0.25, lw=0.5)
+        fig.tight_layout()
+        out["trajectory"] = out_dir / f"feed_eval_trajectory_{ts}.png"
+        fig.savefig(out["trajectory"], dpi=300); plt.close(fig)
+
+        rows = sens["one_at_a_time"][:12][::-1]
+        fig, a_ = plt.subplots(figsize=(7.0, 4.2), dpi=300)
+        base = sens["base_fcr"]
+        for i, r in enumerate(rows):
+            lo, hi = sorted((r["fcr_minus"], r["fcr_plus"]))
+            a_.barh(i, hi - lo, left=lo, color="#4c72b0")
+        a_.set_yticks(range(len(rows))); a_.set_yticklabels([r["parameter"] for r in rows])
+        a_.axvline(base, color="black", lw=0.8); a_.axvspan(LITERATURE_FCR_MIN, LITERATURE_FCR_MAX, color="grey", alpha=0.12)
+        a_.set_xlabel(f"Implied FCR under ±{sens['delta']:.0%} change of one parameter (base {base:.2f})")
+        a_.grid(axis="x", alpha=0.25, lw=0.5); fig.tight_layout()
+        out["tornado"] = out_dir / f"feed_eval_tornado_{ts}.png"
+        fig.savefig(out["tornado"], dpi=300); plt.close(fig)
+        return out
+
     # ── Report ───────────────────────────────────────────────────────────────
-    def _write_report(self, path, sensitivity_rows, real_data, sim_summary):
+    def _write_report(self, path, sensitivity_rows, real_data, sim_summary, *, sensitivity=None,
+                      legacy_summary=None, decomposition=None, figures=None, profiles=None):
         with open(path, "w", encoding="utf-8") as f:
             f.write("# Smart Feed Calculator — Effectiveness Evaluation\n\n")
             f.write(f"**Run date:** {timezone.now().strftime('%Y-%m-%d %H:%M')}\n\n")
@@ -353,6 +539,55 @@ class Command(BaseCommand):
                     f"suggesting the feeding formula's calibration is "
                     f"{'biologically plausible' if in_range else 'worth revisiting — consider adjusting FeedingProfile rates'}.\n\n")
 
+            if decomposition:
+                f.write("### Why the feed ratio changes over the cycle (decomposition)\n\n")
+                f.write("Effective feed (% of biomass/day) = profile rate × temperature factor × size factor. "
+                        "The change between checkpoints is driven mostly by the size factor (fish get bigger) "
+                        "and, secondarily, by the seasonal temperature moving between bands.\n\n")
+                f.write("| Day | Weight (g) | Water T (°C) | Profile rate (%) | Temp. factor | Size factor | "
+                        "Effective feed (% biomass) |\n|---|---|---|---|---|---|---|\n")
+                for r in decomposition:
+                    f.write(f"| {r['day']} | {r['weight_g']} | {r['water_temp_c']} | {r['rate_pct']} | "
+                            f"{r['temp_factor']} | {r['size_factor']} | {r['effective_pct']} |\n")
+                f.write("\n")
+            if figures:
+                f.write("Figures (300 dpi): " + ", ".join(f"`{v.name}`" for v in figures.values()) + "\n\n")
+
+            if legacy_summary is not None:
+                f.write("### Effect of the profile-boundary fix\n\n")
+                f.write(f"With the previous band logic (closed bands, first match: a value exactly on a "
+                        f"boundary took the LOWER band) the implied FCR was **{legacy_summary['implied_fcr']:.3f}**; "
+                        f"with the corrected half-open bands it is **{sim_summary['implied_fcr']:.3f}**. "
+                        f"State which one the paper reports.\n\n")
+
+            if sensitivity:
+                d, mc = sensitivity["delta"], sensitivity["monte_carlo"]
+                f.write(f"## D. Parameter sensitivity (±{d:.0%})\n\n")
+                f.write("### Provenance of the parameters (state this in Methodology)\n\n")
+                for k, v in PARAMETER_PROVENANCE.items():
+                    f.write(f"- **{k}** — {v}\n")
+                f.write("\nNo parameter is calibrated against measured Bangladeshi farm data; the analysis below "
+                        "quantifies how much that matters.\n\n")
+                f.write(f"Base implied FCR: **{sensitivity['base_fcr']:.3f}**.\n\n")
+                f.write("### D1. Group-wise perturbation\n\n| Perturbed group | FCR at −20 % | FCR at +20 % |\n|---|---|---|\n")
+                for name, (lo, hi) in sensitivity["groups"].items():
+                    f.write(f"| {name} | {lo:.3f} | {hi:.3f} |\n")
+                f.write("\n### D2. One-at-a-time (sorted by swing)\n\n"
+                        "| Parameter | FCR at −20 % | FCR at +20 % | Swing |\n|---|---|---|---|\n")
+                for r in sensitivity["one_at_a_time"]:
+                    f.write(f"| {r['parameter']} | {r['fcr_minus']:.3f} | {r['fcr_plus']:.3f} | {r['swing']:.3f} |\n")
+                f.write(f"\n### D3. All parameters at once (Monte Carlo, n = {mc['n']}, seed {mc['seed']}, "
+                        f"each parameter ~ U(0.8, 1.2) × value)\n\n")
+                f.write(f"FCR = **{mc['mean']:.3f} ± {mc['std']:.3f}** (2.5-97.5 %: {mc['p2_5']:.2f}-{mc['p97_5']:.2f}; "
+                        f"min-max {mc['min']:.2f}-{mc['max']:.2f}). "
+                        f"{mc['frac_in_lit_range']:.0%} of draws fall in the literature range "
+                        f"({LITERATURE_FCR_MIN}-{LITERATURE_FCR_MAX}); "
+                        f"{mc['frac_in_bd_range']:.0%} in the BD tilapia range "
+                        f"({LITERATURE_FCR_TYPICAL_BD_TILAPIA[0]}-{LITERATURE_FCR_TYPICAL_BD_TILAPIA[1]}).\n\n")
+                f.write("Note: simulated FCR is close to proportional to every multiplicative parameter, so a "
+                        "±20 % change moves FCR by up to ~±20 %. The model is therefore only as accurate as its "
+                        "parameters; comparison against real farm FCR (>= 2 Bangladeshi farms) remains outstanding.\n\n")
+
             f.write("## Methodology note — size-based feeding adjustment\n\n")
             f.write("An earlier version of this formula scaled feed rate by **water temperature "
                     "only**. A first simulation run (documented in this project's evaluation "
@@ -368,6 +603,9 @@ class Command(BaseCommand):
                     "data remains a reasonable direction for future work.\n\n")
 
             f.write("## Sources\n\n")
+            f.write("> ⚠️ These are pointers collected during development and are NOT verified. The journal "
+                    "forbids unverifiable references: confirm each one (authors, journal, DOI) before "
+                    "citing it, or drop it.\n\n")
             f.write("- FAO. *On-farm feeding and feed management in aquaculture* — "
                     "temperature and body-mass jointly determine appropriate feeding rate.\n")
             f.write("- Rahman & Islam (2021), *Sinking Feed Efficiency in Growth Performance, "
