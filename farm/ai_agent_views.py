@@ -11,6 +11,7 @@ INTEGRATION:
 import json
 import logging
 import base64
+import os
 import re
 from datetime import timedelta
 from django.utils import timezone
@@ -21,6 +22,7 @@ from django.http import JsonResponse, StreamingHttpResponse
 from django.shortcuts import render, get_object_or_404
 from django.views.decorators.http import require_http_methods
 from django.db.models import Count
+from google.genai import types
 
 from .models import DiseaseLog, DiseaseAlert
 
@@ -146,11 +148,23 @@ You genuinely care about the farmer's fish and livelihood."""
 # GEMINI CLIENT
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 def get_gemini_client():
     """Create and return a Google Gemini client."""
     if genai is None:
-        raise RuntimeError("google-genai not found. Run: pip install google-genai")
-    return genai.Client(api_key=settings.GOOGLE_API_KEY)
+        raise RuntimeError(
+            "google-genai not found. Run: pip install google-genai"
+        )
+
+    return genai.Client(
+        api_key=settings.GOOGLE_API_KEY,
+        http_options=types.HttpOptions(
+            base_url=os.getenv(
+                "GOOGLE_GEMINI_BASE_URL",
+                "https://generativelanguage.googleapis.com"
+            )
+        )
+    )
 
 
 def _is_quota_error(error_str: str) -> bool:
