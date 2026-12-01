@@ -1,0 +1,42 @@
+{
+  "async": {
+    "summary": {
+      "requests": 300,
+      "errors": 0,
+      "error_rate": 0.0,
+      "wall_s": 2.2306059000000005,
+      "throughput_rps": 134.49260579827208,
+      "mean_ms": 48.54355100000097,
+      "p50_ms": 45.0831499999822,
+      "p95_ms": 76.46418500000894,
+      "p99_ms": 138.8425430000687,
+      "max_ms": 163.17720000006375
+    },
+    "emails_sent_or_simulated": 10,
+    "alerts_in_db": 20,
+    "abnormal_requests": 105,
+    "worker": {
+      "tasks": 300,
+      "ok": 300,
+      "worker_total_s": 4.552928599999859
+    }
+  },
+  "sync": {
+    "summary": {
+      "requests": 300,
+      "errors": 0,
+      "error_rate": 0.0,
+      "wall_s": 5.266795199999933,
+      "throughput_rps": 56.96063518854954,
+      "mean_ms": 130.733720333338,
+      "p50_ms": 23.729100000082326,
+      "p95_ms": 370.1969549999831,
+      "p99_ms": 416.5406880000978,
+      "max_ms": 431.45430000004126
+    },
+    "emails_sent_or_simulated": 105,
+    "alerts_in_db": 209,
+    "abnormal_requests": 105,
+    "worker": null
+  }
+}
